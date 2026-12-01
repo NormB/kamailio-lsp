@@ -2,6 +2,14 @@
 
 All notable changes to the Kamailio Routing Script extension.
 
+## [0.22.4] — 2026-12-01
+
+### Changed
+
+- **No behavior change: a release of the current source.**
+  - Effect: the server and the extension behave exactly as 0.22.3 did;
+    only the project's CI checks changed.
+
 ## [0.22.3] — 2026-11-26
 
 ### Changed
