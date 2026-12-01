@@ -53,7 +53,13 @@ tree, so it also refuses a commit while anything is unstaged or
 untracked. The push hook refuses a commit without a good signature,
 or one whose author or committer is not you. It then runs rustdoc with
 warnings as errors, the MSRV build, the client's compile and tests, and
-`cargo audit`. `scripts/test-hooks.sh` tests the hooks themselves.
+`cargo audit --deny warnings` over `Cargo.lock` and `fuzz/Cargo.lock`.
+That audit refuses a known vulnerability, an unmaintained crate and a
+version yanked from crates.io; CI runs the same `scripts/gate.sh audit`.
+A crate's maintainers can yank a version after it lands, so a push of
+an unchanged tree can fail it: move off the version with
+`cargo update -p <crate>`. `scripts/test-hooks.sh` tests the hooks
+themselves.
 
 The tests need the proof environment. Write it once where the gate
 reads it:
@@ -75,6 +81,7 @@ lints through the `[lints]` tables in both manifests, and
 ```sh
 scripts/gate.sh commit         # rustfmt check, clippy, the full suite
 scripts/gate.sh push           # rustdoc, MSRV, client, cargo audit
+scripts/gate.sh audit          # cargo audit of both lock files
 scripts/fmt.sh fix             # format with the pinned nightly
 ```
 
