@@ -56,9 +56,15 @@ analyzed, when that package changes version, when the advised version
 is no longer locked, or when a fact the reason depends on stops
 holding.
 
-| Advisory | Package | Record | Why it does not affect kamailio-lsp |
-|---|---|---|---|
-| [GHSA-g3hv-75wg-m249](https://osv.dev/GHSA-g3hv-75wg-m249) | minimatch 10.2.6, in the VS Code client | `client/osv-scanner.toml`, until 2027-02-01 | vscode-languageclient 11.0.1, the only package that pulls minimatch, compiles file-operation globs and document or notebook filter patterns with it. The server advertises no file operations and no notebook sync, and the client's document selector has no pattern, so no user, workspace or file content reaches minimatch. The fixed minimatch 11.0.1 removes `makeRe()`, which vscode-languageclient calls ([microsoft/vscode-languageserver-node#1938](https://github.com/microsoft/vscode-languageserver-node/issues/1938)). |
+No advisory is recorded at present.
+
+[GHSA-g3hv-75wg-m249](https://osv.dev/GHSA-g3hv-75wg-m249) was recorded
+here while the VS Code client resolved minimatch 10.2.6 through
+vscode-languageclient 11.0.1. The client now uses vscode-languageclient
+12.0.0, which resolves minimatch 11.0.10. Neither that advisory nor
+[GHSA-c859-jr93-m5j4](https://osv.dev/GHSA-c859-jr93-m5j4)
+(`minimatch.escape()`, fixed in 11.0.8) covers that version, so the
+record and `client/osv-scanner.toml` are gone.
 
 ## Verifying a release
 
