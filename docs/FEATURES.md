@@ -493,7 +493,8 @@ inside strings of either quote style (both produce the same STRING
 token and modules interpolate the value at fixup); comments and
 `#!` directives never light up.
 
-Both `textDocument/semanticTokens/full` and **`/range`** are served:
+Both `textDocument/semanticTokens/full` and
+**`textDocument/semanticTokens/range`** are served:
 editors that request only the visible slice of a large config get
 exactly the tokens whose start position falls inside the range,
 delta-encoded from a fresh document-absolute origin per the LSP
@@ -621,7 +622,7 @@ built in and used when nothing is configured:
 - **the core language** — parameters, functions and pseudo-variables
   like `debug`, `log_facility`, `children`, harvested from the
   Kamailio 6.1.x cookbook;
-- **every documented module** — 255 of them with their exported
+- **every documented module** — 255 modules, with their exported
   functions and parameters, harvested from the 6.1.5 source tree, so
   `loadmodule "` offers real names and a call like `is_method`
   completes and hovers.
@@ -761,7 +762,7 @@ clients that can't pass options.
   then beside the including file, as Kamailio does (see **Where a
   relative include opens**). `KAMAILIO_LSP_ANALYZER_DEBOUNCE_MS` tunes the analyzer
   debounce (default 300).
-- Runtime toggles (`diagnostics.analyzer`, `completion.snippets`,
+- **Live settings** — runtime toggles (`diagnostics.analyzer`, `completion.snippets`,
   `codeLens.references`, `inlayHints.parameterNames`,
   `inlayHints.defineValues`, `diagnostics.maxProblems`,
   `checkTimeoutMs`) apply **live**: the VS Code client pushes them to

@@ -1396,8 +1396,8 @@ fn reconcile_core_with_grammar(core: &mut CoreDocs, cfg_y: &str, cfg_lex: &str) 
 
 /// Fill in the grammar's own names, given a source tree.
 pub fn reconcile_with_tree(core: &mut CoreDocs, src_root: &Path) {
-    let read = |p: &str| read_lossy(&src_root.join(p)).unwrap_or_default();
-    reconcile_core_with_grammar(core, &read("src/core/cfg.y"), &read("src/core/cfg.lex"));
+    let read = |p: &str| read_tree_file(src_root, p);
+    reconcile_core_with_grammar(core, &read(GRAMMAR), &read(LEXER));
 }
 
 /// How this lexer spells a token.
@@ -1521,7 +1521,7 @@ pub fn parse_socket_attrs_md(md: &str) -> Vec<Item> {
 
 /// The cookbook's `core.md` for a wiki checkout.
 pub fn cookbook_core_md(wiki_root: &Path) -> Option<String> {
-    read_lossy(&cookbook_dir(wiki_root)?.join("core.md"))
+    read_lossy(&cookbook_dir(wiki_root)?.join(CORE_PAGE))
 }
 
 /// Reconcile one set of names against the cookbook's descriptions.
@@ -1548,9 +1548,9 @@ fn describe(accepted: Vec<String>, documented: &[Item], detail: &str) -> Vec<Ite
 
 /// Both socket syntaxes a source tree accepts, described by the wiki.
 pub fn harvest_socket_syntax(src_root: &Path, wiki_root: &Path) -> (Vec<Item>, Vec<Item>) {
-    let read = |p: &str| read_lossy(&src_root.join(p)).unwrap_or_default();
-    let y = read("src/core/cfg.y");
-    let lex = read("src/core/cfg.lex");
+    let read = |p: &str| read_tree_file(src_root, p);
+    let y = read(GRAMMAR);
+    let lex = read(LEXER);
     let documented = cookbook_core_md(wiki_root)
         .map(|md| parse_socket_attrs_md(&md))
         .unwrap_or_default();
@@ -1621,7 +1621,7 @@ const LEVEL_SOURCES: &[&str] = &["src/modules/xlog/xlog.c"];
 pub fn harvest_log_levels(src_root: &Path) -> Vec<String> {
     LEVEL_SOURCES
         .iter()
-        .map(|f| read_lossy(&src_root.join(f)).unwrap_or_default())
+        .map(|f| read_tree_file(src_root, f))
         .map(|src| parse_log_levels_c(&src))
         .find(|v| !v.is_empty())
         .unwrap_or_default()
@@ -2102,10 +2102,10 @@ pub fn harvest_core(wiki_root: &Path) -> CoreDocs {
     let Some(dir) = cookbook_dir(wiki_root) else {
         return CoreDocs::default();
     };
-    let read = |f: &str| read_lossy(&dir.join(f)).unwrap_or_default();
-    let (params, functions) = parse_core_cookbook_md(&read("core.md")).unwrap_or_default();
-    let pvars = parse_pvars_md(&read("pseudovariables.md")).unwrap_or_default();
-    let (routes, statements) = parse_core_blocks_md(&read("core.md")).unwrap_or_default();
+    let read = |f: &str| read_wiki_page(&dir, f);
+    let (params, functions) = parse_core_cookbook_md(&read(CORE_PAGE)).unwrap_or_default();
+    let pvars = parse_pvars_md(&read(PVARS_PAGE)).unwrap_or_default();
+    let (routes, statements) = parse_core_blocks_md(&read(CORE_PAGE)).unwrap_or_default();
     CoreDocs {
         functions,
         params,
@@ -2116,6 +2116,46 @@ pub fn harvest_core(wiki_root: &Path) -> CoreDocs {
         listen_modifiers: Vec::new(),
         log_levels: Vec::new(),
     }
+}
+
+/// The cookbook pages the core harvest reads.
+const CORE_PAGE: &str = "core.md";
+const PVARS_PAGE: &str = "pseudovariables.md";
+
+/// Every cookbook page under a wiki checkout's cookbook directory that
+/// the harvest reads. [`tree_fingerprint`] stats each one, and the
+/// harvest reads them only through `read_wiki_page`, which refuses,
+/// in a debug build, a page this list does not hold.
+pub const WIKI_PAGES: &[&str] = &[CORE_PAGE, PVARS_PAGE];
+
+/// The grammar and lexer the socket syntax and the core names are
+/// read from.
+const GRAMMAR: &str = "src/core/cfg.y";
+const LEXER: &str = "src/core/cfg.lex";
+
+/// Every file under a source tree's root, outside the module
+/// directories, that the harvest reads. [`tree_fingerprint`] stats
+/// each one, and the harvest reads them only through
+/// `read_tree_file`, which refuses, in a debug build, a file this
+/// list does not hold.
+pub const TREE_FILES: &[&str] = &[GRAMMAR, LEXER, LEVEL_SOURCES[0]];
+
+/// The text of one of [`TREE_FILES`], or `""` when the tree lacks it.
+fn read_tree_file(src_root: &Path, rel: &str) -> String {
+    debug_assert!(
+        TREE_FILES.contains(&rel),
+        "{rel} is harvested but not in TREE_FILES, so the cache would not see it change"
+    );
+    read_lossy(&src_root.join(rel)).unwrap_or_default()
+}
+
+/// The text of one of [`WIKI_PAGES`] in `cookbook`, or `""`.
+fn read_wiki_page(cookbook: &Path, page: &str) -> String {
+    debug_assert!(
+        WIKI_PAGES.contains(&page),
+        "{page} is harvested but not in WIKI_PAGES, so the cache would not see it change"
+    );
+    read_lossy(&cookbook.join(page)).unwrap_or_default()
 }
 
 /// Cache format/keying version: fold into the fingerprint so any
@@ -2141,34 +2181,49 @@ fn file_stamp(p: &Path) -> (u64, u128) {
 /// A change-detector for a harvest: a manifest of every file the
 /// harvest reads — each module's `README` (size + mtime; module
 /// directories without one still contribute an entry, so additions
-/// and removals register) and the wiki cookbook pages — plus the
-/// canonical roots and [`CACHE_SCHEMA_VERSION`], hashed.  Editing a
-/// harvested file's CONTENT invalidates even though no directory
-/// mtime moves.
+/// and removals register), each module's C sources and headers, the
+/// headers under the tree's `lib` directory, [`TREE_FILES`] and the
+/// [`WIKI_PAGES`] — plus the canonical roots and
+/// [`CACHE_SCHEMA_VERSION`], hashed. Editing a harvested file's
+/// CONTENT invalidates even though no directory mtime moves.
 pub fn tree_fingerprint(tree_root: &Path, wiki_root: Option<&Path>) -> String {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let tree = canon(tree_root);
     let mods = modules_dir(&tree);
-    // sorted (name, README size, README mtime) per module directory;
-    // names are length-prefixed so hostile names (separators,
+    // sorted (name, size, mtime) per module directory and per source
+    // file; names are length-prefixed so hostile names (separators,
     // backslashes, quotes) cannot forge manifest boundaries
+    let stamp = |name: &str, p: &Path| {
+        let (size, mtime) = file_stamp(p);
+        format!("{}:{name}|{size}|{mtime}", name.len())
+    };
     let mut entries: Vec<String> = Vec::new();
+    let mut sources: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&mods) {
         for e in rd.flatten() {
             if !e.path().is_dir() {
                 continue;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            let (size, mtime) = file_stamp(&e.path().join("README"));
-            entries.push(format!("{}:{name}|{size}|{mtime}", name.len()));
+            entries.push(stamp(&name, &e.path().join("README")));
+            // the parameter tables and function aliases come from here
+            sources.extend(c_sources(&e.path(), true));
         }
+    }
+    // the parameter-table macros some modules use are defined here
+    if let Some(lib) = lib_dir(&tree) {
+        sources.extend(c_sources(&lib, true));
+    }
+    sources.extend(TREE_FILES.iter().map(|f| tree.join(f)));
+    for p in &sources {
+        entries.push(stamp(&p.display().to_string(), p));
     }
     entries.sort();
     let wiki_part = match wiki_root {
         Some(w) => {
             let w = canon(w);
             let book = cookbook_dir(&w).unwrap_or_else(|| w.clone());
-            let pages: Vec<String> = ["core.md", "pseudovariables.md"]
+            let pages: Vec<String> = WIKI_PAGES
                 .iter()
                 .map(|f| {
                     let (size, mtime) = file_stamp(&book.join(f));

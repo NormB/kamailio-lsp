@@ -15,29 +15,12 @@ fn read(rel: &str) -> String {
         .unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
-/// Init options the server reads.
-///
-/// Every read goes through an `opts`/`s` map, and two `.get("...")`
-/// calls in the file are not settings at all: `.get("route")` indexes
-/// a JSON body, and `.get("kamailioLsp")` unwraps the namespace. A
-/// first version of this gate swept both up and reported them as
-/// unreachable settings — the gate being wrong, not the code — so
-/// both are named here rather than filtered by a shape rule that
-/// would quietly swallow a real setting too.
+/// Init options the server reads: every field of the typed settings
+/// struct the server reads `initializationOptions` with.
 fn server_options() -> BTreeSet<String> {
-    const NOT_SETTINGS: &[&str] = &["route", "kamailioLsp"];
-    let src = read("src/server.rs");
-    let mut out = BTreeSet::new();
-    for (i, _) in src.match_indices(".get(\"") {
-        if let Some((name, _)) = src[i + 6..].split_once('"')
-            && !name.is_empty()
-            && !NOT_SETTINGS.contains(&name)
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
-        {
-            out.insert(name.to_string());
-        }
-    }
-    out
+    kamailio_lsp::settings::Settings::keys()
+        .into_iter()
+        .collect()
 }
 
 /// How the client renames a manifest setting on its way to the
@@ -102,26 +85,10 @@ fn restart_settings() -> BTreeSet<String> {
 /// Settings whose VALUE the server reads at initialize only — as
 /// opposed to the runtime toggles pushed by `didChangeConfiguration`.
 fn initialize_only() -> BTreeSet<String> {
-    let src = read("src/server.rs");
-    let init = src
-        .split_once("async fn initialize")
-        .and_then(|(_, r)| r.split_once("Ok(InitializeResult"))
-        .map(|(b, _)| b.to_string())
-        .expect("initialize exists");
-    let runtime = src
-        .split_once("did_change_configuration")
-        .map(|(_, r)| r.to_string())
-        .unwrap_or_default();
-    let named = |hay: &str| -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        for (i, _) in hay.match_indices(".get(\"") {
-            if let Some((n, _)) = hay[i + 6..].split_once('"') {
-                out.insert(n.to_string());
-            }
-        }
-        out
-    };
-    named(&init).difference(&named(&runtime)).cloned().collect()
+    let live: BTreeSet<String> = kamailio_lsp::settings::LiveSettings::keys()
+        .into_iter()
+        .collect();
+    server_options().difference(&live).cloned().collect()
 }
 
 #[test]
@@ -248,42 +215,37 @@ fn the_restart_list_names_no_setting_that_does_not_exist() {
     );
 }
 
-/// The option scan must see every read site.
+/// The server reads a setting only through `settings::Settings`.
 ///
-/// This gate's first version bounded the scan to two handler bodies
-/// and captured five options out of twelve, then reported the rest as
-/// unreachable — the scan being wrong, not the code. A scan that
-/// silently narrows turns every gate built on it into a gate that
-/// passes for the wrong reason.
+/// The gates above list settings with `Settings::keys()`. A setting
+/// read some other way, with `opts.get("name")` on the raw JSON, would
+/// be invisible to all of them, so the server holds no such read: the
+/// two `.get("...")` calls it keeps are not settings (`route` indexes a
+/// JSON body, `kamailioLsp` unwraps the namespace a client may send).
 #[test]
-fn the_option_scan_sees_every_read_site() {
-    let src = read("src/server.rs");
+fn the_server_reads_settings_only_through_the_typed_struct() {
     const NOT_SETTINGS: &[&str] = &["route", "kamailioLsp"];
-    let scanned = server_options();
-
-    // This server reads its settings in TWO places — the
-    // initialization options and the live configuration change — so a
-    // setting has more read SITES than it has names, and counting
-    // sites against names compares two different things. What must
-    // hold is that no site is invisible to the scan.
-    let mut unseen: Vec<String> = Vec::new();
+    let src = read("src/server.rs");
+    let mut raw: Vec<String> = Vec::new();
     let mut sites = 0usize;
     for (i, _) in src.match_indices(".get(\"") {
         let Some((name, _)) = src[i + 6..].split_once('"') else {
             continue;
         };
         sites += 1;
-        if !NOT_SETTINGS.contains(&name) && !scanned.contains(name) {
-            unseen.push(name.to_string());
+        if !NOT_SETTINGS.contains(&name) {
+            raw.push(name.to_string());
         }
     }
-    // POSITIVE CONTROL: the file was read and does have read sites,
-    // so an empty `unseen` is a measurement and not an empty scan.
-    assert!(sites >= 10, "only {sites} read site(s) found");
+    // POSITIVE CONTROL: the two known non-setting reads are found, so
+    // an empty `raw` is a measurement and not an empty scan.
+    assert_eq!(
+        sites, 2,
+        "expected the two non-setting reads, found {sites}"
+    );
     assert!(
-        unseen.is_empty(),
-        "these are read and the scan does not see them, so every gate built on \
-         it passes for the wrong reason: {unseen:?}"
+        raw.is_empty(),
+        "read from the raw JSON instead of settings::Settings, so no gate lists them: {raw:?}"
     );
 }
 

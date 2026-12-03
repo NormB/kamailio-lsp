@@ -240,3 +240,90 @@ fn adversarial_module_names_are_fingerprint_distinct_and_safe() {
     assert_eq!(fa, tree_fingerprint(&a, None), "fingerprint is stable");
     assert_ne!(fa, fb);
 }
+
+/// Whether a change to `rel` (under the tree, or under the wiki when
+/// `in_wiki`) changes the fingerprint. The second write has another
+/// length, so the size in the manifest differs whatever the clock's
+/// granularity.
+fn edit_changes_fingerprint(tag: &str, rel: &str, in_wiki: bool) -> bool {
+    let tree = mk_tree(&format!("edit-{tag}"));
+    let wiki = mk_wiki(&format!("edit-{tag}"));
+    let path = if in_wiki {
+        wiki.join(rel)
+    } else {
+        tree.join(rel)
+    };
+    std::fs::create_dir_all(path.parent().expect("a file under a root")).expect("its directory");
+    std::fs::write(&path, "a").expect("the first write");
+    let before = tree_fingerprint(&tree, Some(&wiki));
+    std::fs::write(&path, "ab").expect("the second write");
+    before != tree_fingerprint(&tree, Some(&wiki))
+}
+
+/// The harvest reads more than the module READMEs and the two wiki
+/// pages: the grammar and lexer (socket syntax and the reconciled core
+/// names), `xlog.c` (the log levels), every module's C sources and
+/// headers (parameter tables, function aliases) and the macros under
+/// `src/lib`. An edit to any of them must reach the reader, so each
+/// must change the fingerprint.
+#[test]
+fn every_source_the_harvest_reads_is_fingerprinted() {
+    let mut missed = Vec::new();
+    for (i, (rel, in_wiki)) in [
+        ("src/core/cfg.y", false),
+        ("src/core/cfg.lex", false),
+        ("src/modules/xlog/xlog.c", false),
+        ("src/modules/m/m.c", false),
+        ("src/modules/m/m.h", false),
+        ("src/lib/reg.h", false),
+        ("core.md", true),
+        ("pseudovariables.md", true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if !edit_changes_fingerprint(&i.to_string(), rel, *in_wiki) {
+            missed.push(*rel);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "an edit to these left the fingerprint unchanged, so a stale cache would be served: {missed:?}"
+    );
+}
+
+/// A file no harvest reads leaves the fingerprint alone.
+#[test]
+fn an_unharvested_file_leaves_the_fingerprint_alone() {
+    assert!(
+        !edit_changes_fingerprint("unread", "src/modules/m/notes.txt", false),
+        "a file no harvest reads changed the fingerprint"
+    );
+}
+
+/// Every file the core harvest reads outside the module directories,
+/// and every wiki page it reads, is in the fingerprint. The harvest
+/// reads them only through `TREE_FILES` and `WIKI_PAGES` (a debug build
+/// refuses any other read, and the harvest tests run one), so a file
+/// added to the harvest cannot be left out of the fingerprint.
+#[test]
+fn every_listed_file_is_fingerprinted() {
+    let tree_files = kamailio_lsp::catalog::TREE_FILES;
+    let pages = kamailio_lsp::catalog::WIKI_PAGES;
+    assert!(
+        tree_files.len() >= 3 && pages.len() >= 2,
+        "{tree_files:?} {pages:?}"
+    );
+    let mut missed: Vec<&str> = Vec::new();
+    for (i, rel) in tree_files.iter().enumerate() {
+        if !edit_changes_fingerprint(&format!("tree-{i}"), rel, false) {
+            missed.push(rel);
+        }
+    }
+    for (i, rel) in pages.iter().enumerate() {
+        if !edit_changes_fingerprint(&format!("page-{i}"), rel, true) {
+            missed.push(rel);
+        }
+    }
+    assert!(missed.is_empty(), "not fingerprinted: {missed:?}");
+}

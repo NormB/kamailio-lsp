@@ -44,7 +44,7 @@ use tower_lsp_server::ls_types::{
 };
 use tower_lsp_server::{Client, LanguageServer};
 
-use crate::{analyze, catalog, diag, logic};
+use crate::{analyze, catalog, diag, logic, settings};
 
 /// Reads a setting or cache that a handler may be writing.
 ///
@@ -182,22 +182,46 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// Read the assistance toggle out of a settings object.
+    /// Apply the settings that take effect without a restart.
     ///
     /// This server reads its settings in two places — the
     /// initialization options and the live configuration change — so
-    /// the toggle is written once and called from both. Written twice
-    /// it would drift, and a toggle that works on startup but not
-    /// live is the one case it exists to cover.
+    /// the live ones are applied here and called from both. Written
+    /// twice they would drift, and a toggle that works on startup but
+    /// not live is the one case this exists to cover.
     ///
     /// An absent value means unchanged: an editor that sends only
     /// what changed must not turn the popups back on by way of an
     /// unrelated setting.
-    fn apply_assistance(&self, opts: &serde_json::Value) {
-        if let Some(b) = opts.get("assistance").and_then(|v| v.as_bool()) {
+    fn apply_live(&self, s: &settings::LiveSettings) {
+        if let Some(b) = s.snippet_completions {
+            *write_lock(&self.snippet_completions) = b;
+        }
+        if let Some(b) = s.analyzer_diagnostics {
+            *write_lock(&self.analyzer_enabled) = b;
+        }
+        if let Some(b) = s.inlay_hint_parameter_names {
+            *write_lock(&self.inlay_parameter_names) = b;
+        }
+        if let Some(b) = s.inlay_hint_define_values {
+            *write_lock(&self.inlay_define_values) = b;
+        }
+        if let Some(b) = s.code_lens_references {
+            *write_lock(&self.code_lens_refs) = b;
+        }
+        if let Some(b) = s.assistance {
             *write_lock(&self.assistance) = b;
         } else if let Ok(v) = std::env::var("KAMAILIO_LSP_ASSISTANCE") {
             *write_lock(&self.assistance) = !(v == "0" || v.eq_ignore_ascii_case("false"));
+        }
+        if let Some(n) = s.max_diagnostics {
+            *write_lock(&self.max_diagnostics) = (n as usize).max(1);
+        }
+        if let Some(ms) = s.check_timeout_ms {
+            *write_lock(&self.check_timeout) = logic::resolve_timeout(
+                Some(ms),
+                std::env::var("KAMAILIO_LSP_CHECK_TIMEOUT_MS").ok(),
+            );
         }
     }
 
@@ -1468,70 +1492,38 @@ impl LanguageServer for Backend {
             .and_then(|w| w.work_done_progress)
             .unwrap_or(false);
         // Resolution order: initializationOptions, then environment.
-        let opts = p.initialization_options.unwrap_or_default();
+        let opts = settings::Settings::from_json(&p.initialization_options.unwrap_or_default());
         let bin = logic::resolve_bin(
-            opts.get("kamailioPath").and_then(|v| v.as_str()),
+            opts.kamailio_path.as_deref(),
             std::env::var("KAMAILIO_LSP_BIN").ok(),
         );
         *write_lock(&self.kamailio_bin) = bin;
 
-        if let Some(b) = opts.get("snippetCompletions").and_then(|v| v.as_bool()) {
-            *write_lock(&self.snippet_completions) = b;
-        }
-        if let Some(b) = opts.get("analyzerDiagnostics").and_then(|v| v.as_bool()) {
-            *write_lock(&self.analyzer_enabled) = b;
-        }
-        if let Some(b) = opts
-            .get("inlayHintParameterNames")
-            .and_then(|v| v.as_bool())
-        {
-            *write_lock(&self.inlay_parameter_names) = b;
-        }
-        if let Some(b) = opts.get("inlayHintDefineValues").and_then(|v| v.as_bool()) {
-            *write_lock(&self.inlay_define_values) = b;
-        }
-        if let Some(b) = opts.get("codeLensReferences").and_then(|v| v.as_bool()) {
-            *write_lock(&self.code_lens_refs) = b;
-        }
-        self.apply_assistance(&opts);
-        if let Some(n) = opts.get("maxDiagnostics").and_then(|v| v.as_u64()) {
-            *write_lock(&self.max_diagnostics) = (n as usize).max(1);
-        }
-        if let Some(d) = opts.get("cacheDir").and_then(|v| v.as_str())
+        self.apply_live(&opts.live);
+        if let Some(d) = opts.cache_dir.as_deref()
             && !d.is_empty()
         {
             *write_lock(&self.cache_dir_opt) = Some(d.to_string());
         }
-        if let Some(ms) = opts.get("checkTimeoutMs").and_then(|v| v.as_u64()) {
-            *write_lock(&self.check_timeout) = logic::resolve_timeout(
-                Some(ms),
-                std::env::var("KAMAILIO_LSP_CHECK_TIMEOUT_MS").ok(),
-            );
-        }
 
         let src = opts
-            .get("kamailioSrc")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
+            .kamailio_src
+            .clone()
             .or_else(|| std::env::var("KAMAILIO_LSP_SRC").ok())
             .filter(|s| !s.is_empty());
         // the harvest happens in `initialized` so a large tree never
         // delays the initialize handshake
         *write_lock(&self.src) = src;
 
-        *write_lock(&self.version_in_hints) = opts
-            .get("versionInHints")
-            .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| {
-                std::env::var("KAMAILIO_LSP_VERSION_IN_HINTS")
-                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false)
-            });
+        *write_lock(&self.version_in_hints) = opts.version_in_hints.unwrap_or_else(|| {
+            std::env::var("KAMAILIO_LSP_VERSION_IN_HINTS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        });
 
         *write_lock(&self.wanted_version) = opts
-            .get("kamailioVersion")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
+            .kamailio_version
+            .clone()
             .or_else(|| std::env::var("KAMAILIO_LSP_VERSION").ok())
             .filter(|s| !s.is_empty());
         *write_lock(&self.watched_files_dynamic) = p
@@ -1563,13 +1555,12 @@ impl LanguageServer for Backend {
             .filter_map(|f| f.uri.to_file_path().map(|p| p.into_owned()))
             .collect();
         let wiki = opts
-            .get("kamailioWiki")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
+            .kamailio_wiki
+            .clone()
             .or_else(|| std::env::var("KAMAILIO_LSP_WIKI").ok())
             .filter(|s| !s.is_empty());
         *write_lock(&self.wiki) = wiki;
-        if let Some(mp) = opts.get("modulesPath").and_then(|v| v.as_str())
+        if let Some(mp) = opts.modules_path.as_deref()
             && !mp.is_empty()
         {
             *write_lock(&self.modules_path) = Some(mp.to_string());
@@ -2045,31 +2036,7 @@ impl LanguageServer for Backend {
         // unparseable is ignored.
         let s = &p.settings;
         let s = s.get("kamailioLsp").unwrap_or(s);
-        if let Some(b) = s.get("analyzerDiagnostics").and_then(|v| v.as_bool()) {
-            *write_lock(&self.analyzer_enabled) = b;
-        }
-        if let Some(b) = s.get("snippetCompletions").and_then(|v| v.as_bool()) {
-            *write_lock(&self.snippet_completions) = b;
-        }
-        if let Some(b) = s.get("inlayHintParameterNames").and_then(|v| v.as_bool()) {
-            *write_lock(&self.inlay_parameter_names) = b;
-        }
-        if let Some(b) = s.get("inlayHintDefineValues").and_then(|v| v.as_bool()) {
-            *write_lock(&self.inlay_define_values) = b;
-        }
-        if let Some(b) = s.get("codeLensReferences").and_then(|v| v.as_bool()) {
-            *write_lock(&self.code_lens_refs) = b;
-        }
-        self.apply_assistance(s);
-        if let Some(n) = s.get("maxDiagnostics").and_then(|v| v.as_u64()) {
-            *write_lock(&self.max_diagnostics) = (n as usize).max(1);
-        }
-        if let Some(ms) = s.get("checkTimeoutMs").and_then(|v| v.as_u64()) {
-            *write_lock(&self.check_timeout) = logic::resolve_timeout(
-                Some(ms),
-                std::env::var("KAMAILIO_LSP_CHECK_TIMEOUT_MS").ok(),
-            );
-        }
+        self.apply_live(&settings::LiveSettings::from_json(s));
         // retuned toggles must apply to what is already on screen:
         // republish diagnostics for every open document
         let open_docs: Vec<(Uri, i32, String)> = self
