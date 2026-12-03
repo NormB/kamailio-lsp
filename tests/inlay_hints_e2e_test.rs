@@ -264,3 +264,62 @@ fn preprocessor_symbols_show_what_they_expand_to() {
     );
     let _ = child.kill();
 }
+
+/// `inlayHintDefineValues` turns the define hints off at startup, and
+/// back on without a restart. The server applies its live settings in
+/// one place for both paths, so this covers the startup read and the
+/// live one.
+#[test]
+fn the_define_value_setting_applies_at_startup_and_live() {
+    let scratch = common::Scratch::new("kamlsp-hint-def-toggle");
+    let base = scratch.path().to_path_buf();
+    std::fs::create_dir_all(&base).expect("the scratch directory");
+    let text =
+        "#!KAMAILIO\n#!define PORT 5060\nrequest_route {\n#!ifdef PORT\n    exit;\n#!endif\n}\n";
+    let cfg = base.join("t.cfg");
+    std::fs::write(&cfg, text).expect("the test writes its config");
+    let uri = format!("file://{}", cfg.display());
+    let mut child = Server::new(
+        Command::new(env!("CARGO_BIN_EXE_kamailio-lsp"))
+            .env("KAMAILIO_LSP_BIN", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server starts"),
+        &base,
+    );
+    let rx = common::spawn_reader(&mut child);
+    let mut stdin = child.stdin.take().expect("the server's stdin");
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "capabilities":{}, "initializationOptions": {"inlayHintDefineValues": false}}}),
+    );
+    common::wait_for(&rx, |v| v["id"] == 1, "initialize");
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+    );
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":uri,"languageId":"kamailio-cfg","version":1,"text":text}}}),
+    );
+    let define_hints =
+        |got: &[(u64, u64, String)]| got.iter().filter(|(_, _, l)| l.starts_with("= ")).count();
+    let off = hints(&mut stdin, &rx, &uri, 2, 0, 20);
+    assert_eq!(
+        define_hints(&off),
+        0,
+        "the setting is off at startup: {off:?}"
+    );
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{
+            "settings":{"kamailioLsp":{"inlayHintDefineValues": true}}}}),
+    );
+    let on = hints(&mut stdin, &rx, &uri, 3, 0, 20);
+    assert_eq!(define_hints(&on), 1, "turned on without a restart: {on:?}");
+    let _ = child.kill();
+}

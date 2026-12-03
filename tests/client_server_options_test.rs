@@ -12,19 +12,11 @@
 
 use std::collections::BTreeSet;
 
-/// Every name the server looks up in its options object.
-///
-/// Whitespace is stripped before the search because rustfmt wraps the
-/// long ones as `opts\n    .get("name")`. A scan for the literal
-/// `opts.get("` sees eight of the twelve and, worse, still satisfies a
-/// count-based vacuity guard while missing exactly the ones that were
-/// broken.
-fn options_the_server_reads(src: &str) -> BTreeSet<String> {
-    let flat: String = src.chars().filter(|c| !c.is_whitespace()).collect();
-    flat.split("opts.get(\"")
-        .skip(1)
-        .filter_map(|rest| rest.split('"').next())
-        .map(str::to_string)
+/// Every name the server reads from its options object: the fields of
+/// its typed settings struct.
+fn options_the_server_reads() -> BTreeSet<String> {
+    kamailio_lsp::settings::Settings::keys()
+        .into_iter()
         .collect()
 }
 
@@ -97,10 +89,10 @@ fn object_keys(src: &str, opener: &str) -> BTreeSet<String> {
 #[test]
 fn every_option_the_server_reads_is_one_the_client_sends() {
     let root = env!("CARGO_MANIFEST_DIR");
-    let server = std::fs::read_to_string(format!("{root}/src/server.rs")).unwrap();
+
     let client = std::fs::read_to_string(format!("{root}/client/src/extension.ts")).unwrap();
 
-    let wanted = options_the_server_reads(&server);
+    let wanted = options_the_server_reads();
     let mut sent = object_keys(&client, "initializationOptions: {");
     sent.extend(object_keys(&client, "settings: {"));
 
