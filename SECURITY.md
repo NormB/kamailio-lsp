@@ -46,15 +46,16 @@ impact assessment, and (optionally) your name/handle for credit.
 
 ## Advisories recorded as not affecting kamailio-lsp
 
-A dependency advisory with no usable fixed version can be recorded as
-not affecting the project in an `osv-scanner.toml` next to the
-lockfile, with the reason and an `ignoreUntil` date. OSV-Scanner and
-the OpenSSF Scorecard honor the record. `tests/npm_advisory_test.rs`
-fails when a record has no reason or its date has passed, when the
-reason does not name the version of the pulling package that was
-analyzed, when that package changes version, when the advised version
-is no longer locked, or when a fact the reason depends on stops
-holding.
+CI's npm-audit job and the push hook run osv-scanner over every
+tracked JavaScript lockfile (`scripts/gate.sh npm-audit`). They fail on
+any advisory in [osv.dev](https://osv.dev/) that covers a locked
+version. A dependency advisory with no usable fixed version can be
+recorded as not affecting the project in an `osv-scanner.toml` next to
+the lockfile, with the reason and an `effectiveUntil` date. OSV-Scanner
+and the OpenSSF Scorecard honor the record. The record stops applying
+on its date, and the gate fails when a record matches nothing.
+`tests/osv_scanner_config_test.rs` fails when a record has no reason
+or no date. `CONTRIBUTING.md` shows a record.
 
 No advisory is recorded at present.
 
