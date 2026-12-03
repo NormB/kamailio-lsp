@@ -2,6 +2,16 @@
 
 All notable changes to the Kamailio Routing Script extension.
 
+## [0.22.5] — 2026-12-02
+
+### Security
+
+- **The extension no longer bundles a minimatch release with known advisories.**
+  - Effect: vscode-languageclient 12.0.0 brings minimatch 11.0.10, which
+    neither GHSA-c859-jr93-m5j4 nor GHSA-g3hv-75wg-m249 covers.
+  - Limit: no feature changes; the extension could reach neither advisory.
+  - Docs: [Advisories recorded as not affecting kamailio-lsp](https://github.com/NormB/kamailio-lsp/blob/main/SECURITY.md#advisories-recorded-as-not-affecting-kamailio-lsp).
+
 ## [0.22.4] — 2026-12-01
 
 ### Changed
