@@ -10,13 +10,16 @@
 //! (OSV-Scanner and the OpenSSF Scorecard read it), and [`NOT_AFFECTED`]
 //! names the only package allowed to pull the affected one.
 //!
-//! The current record, GHSA-g3hv-75wg-m249 in minimatch, holds because
-//! minimatch is reached only through vscode-languageclient 11.0.1, which
-//! calls it on two paths: file-operation globs the server registers, and
-//! the `pattern` of a document or notebook filter. The rules here keep
-//! both closed: the server's file-operation globs and filter patterns
-//! must be string literals and it advertises no notebook sync, and the
-//! client's document selector has no pattern.
+//! No record is needed at present: the client resolves minimatch 11.0.10
+//! through vscode-languageclient 12.0.0, which no advisory here covers.
+//! Until then GHSA-g3hv-75wg-m249 was recorded, through
+//! vscode-languageclient 11.0.1. vscode-languageclient calls minimatch on
+//! two paths: file-operation globs the server registers, and the
+//! `pattern` of a document or notebook filter. The rules here keep both
+//! closed, so a future record can rest on them: the server's
+//! file-operation globs and filter patterns must be string literals and
+//! it advertises no notebook sync, and the client's document selector has
+//! no pattern.
 //!
 //! Each rule is a function of the text it reads, so the tests at the end
 //! drive it with text that breaks the rule as well as the real files.
@@ -40,6 +43,15 @@ const ADVISORIES: &[Advisory] = &[
         fixed: (11, 0, 1),
         id: "GHSA-g3hv-75wg-m249",
     },
+    // minimatch.escape() output that matches more or less than the
+    // literal input: 7.4.0 through 11.0.7
+    // (https://osv.dev/GHSA-c859-jr93-m5j4). Releases before 7.4.0 have
+    // no escape() and are covered by the entry above.
+    Advisory {
+        package: "minimatch",
+        fixed: (11, 0, 8),
+        id: "GHSA-c859-jr93-m5j4",
+    },
 ];
 
 /// An advisory recorded as not affecting kamailio-lsp, and the one
@@ -51,12 +63,9 @@ struct NotAffected {
     via_version: &'static str,
 }
 
-/// The not-affected records the `osv-scanner.toml` files may hold.
-const NOT_AFFECTED: &[NotAffected] = &[NotAffected {
-    id: "GHSA-g3hv-75wg-m249",
-    via: "vscode-languageclient",
-    via_version: "11.0.1",
-}];
+/// The not-affected records the `osv-scanner.toml` files may hold. None
+/// at present; [`FIXTURE_NOT_AFFECTED`] shows the shape of one.
+const NOT_AFFECTED: &[NotAffected] = &[];
 
 /// The lockfile names this test reads.
 const NPM_LOCKFILES: &[&str] = &["package-lock.json", "npm-shrinkwrap.json"];
@@ -637,12 +646,29 @@ fn lockfile(entries: &[(&str, &str)]) -> String {
     )
 }
 
+/// The advisory the rule tests use: one package, fixed in 11.0.1. The
+/// rule tests carry their own tables, so a change to [`ADVISORIES`] or
+/// [`NOT_AFFECTED`] (an advisory added, a record removed) changes what
+/// the repository is checked against, not what the rules are shown to do.
+const FIXTURE_ADVISORIES: &[Advisory] = &[Advisory {
+    package: "minimatch",
+    fixed: (11, 0, 1),
+    id: "GHSA-g3hv-75wg-m249",
+}];
+
+/// The not-affected record the rule tests use.
+const FIXTURE_NOT_AFFECTED: &[NotAffected] = &[NotAffected {
+    id: "GHSA-g3hv-75wg-m249",
+    via: "vscode-languageclient",
+    via_version: "11.0.1",
+}];
+
 /// The `packages` entry of the parent the not-affected record covers, at
 /// the version the analysis read, requiring `minimatch`.
 fn analyzed_parent() -> String {
     format!(
         "{{\"version\": \"{}\", \"dependencies\": {{\"minimatch\": \"^10.2.6\"}}}}",
-        NOT_AFFECTED[0].via_version
+        FIXTURE_NOT_AFFECTED[0].via_version
     )
 }
 
@@ -661,7 +687,7 @@ fn client_lock(minimatch: &str) -> String {
 const DAY: (u32, u32, u32) = (2026, 11, 3);
 
 fn ignore(until: (u32, u32, u32)) -> Ignore {
-    let record = &NOT_AFFECTED[0];
+    let record = &FIXTURE_NOT_AFFECTED[0];
     Ignore {
         id: record.id.into(),
         reason: Some(format!(
@@ -673,7 +699,7 @@ fn ignore(until: (u32, u32, u32)) -> Ignore {
 }
 
 fn problems(lock: &str, ignores: &[Ignore]) -> Vec<String> {
-    lockfile_problems(lock, ignores, ADVISORIES, NOT_AFFECTED, DAY)
+    lockfile_problems(lock, ignores, FIXTURE_ADVISORIES, FIXTURE_NOT_AFFECTED, DAY)
 }
 
 #[test]
@@ -772,7 +798,7 @@ fn another_parent_of_the_affected_package_fails() {
 
 #[test]
 fn a_reason_that_names_the_analyzed_version_passes() {
-    let record = &NOT_AFFECTED[0];
+    let record = &FIXTURE_NOT_AFFECTED[0];
     for reason in [
         format!("{} {}", record.via, record.via_version),
         format!("only {} {}.", record.via, record.via_version),
@@ -792,7 +818,7 @@ fn a_reason_that_names_the_analyzed_version_passes() {
 
 #[test]
 fn a_reason_that_names_another_version_fails() {
-    let record = &NOT_AFFECTED[0];
+    let record = &FIXTURE_NOT_AFFECTED[0];
     for reason in [
         format!("{} 0.0.1", record.via),
         format!("{} {}0", record.via, record.via_version),
