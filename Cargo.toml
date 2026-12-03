@@ -17,6 +17,11 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tower-lsp-server = "0.23"
 
+# tests/osv_scanner_config_test.rs reads every osv-scanner.toml with a real
+# TOML parser.
+[dev-dependencies]
+toml = "1"
+
 # The lints the Google Rust Style Guide names
 # (https://google.github.io/styleguide/rustguide.html), denied in every
 # target. scripts/gate.sh and CI run clippy with these;
