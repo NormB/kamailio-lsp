@@ -429,14 +429,36 @@ pub fn parse_readme_txt(module: &str, txt: &str) -> Result<ModuleDoc, String> {
     Ok(out)
 }
 
-/// The modules directory of a tree: `src/modules` (a Kamailio source
-/// checkout) or `modules` (being pointed at `src/` itself).
+/// Where a tree keeps its modules, one directory each, by path under
+/// the tree's root, in the order they are tried: `src/modules` (a
+/// Kamailio source checkout), then `modules` (being pointed at `src/`
+/// itself).
+pub const MODULES_DIRS: &[&str] = &["src/modules", "modules"];
+/// A module's documentation, by name under its directory.
+pub const MODULE_README: &str = "README";
+/// Where a tree keeps the shared library a module's table can splice
+/// macros from, in the order they are tried: Kamailio keeps it at
+/// `src/lib`; a tree rooted inside `src` has it alongside `modules`.
+pub const LIB_DIRS: &[&str] = &["src/lib", "lib"];
+/// The extension of the C sources the harvest reads.
+pub const C_SOURCE_EXT: &str = "c";
+/// The extension of the C headers the harvest reads.
+pub const C_HEADER_EXT: &str = "h";
+
+/// `rel`, a `/`-separated path, under `root`, one component at a time,
+/// so the result uses the platform's separator throughout.
+fn under(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(root.to_path_buf(), |p, c| p.join(c))
+}
+
+/// The modules directory of a tree: the first of [`MODULES_DIRS`] when
+/// it is a directory, else the second.
 fn modules_dir(tree_root: &Path) -> PathBuf {
-    let nested = tree_root.join("src").join("modules");
+    let nested = under(tree_root, MODULES_DIRS[0]);
     if nested.is_dir() {
         nested
     } else {
-        tree_root.join("modules")
+        under(tree_root, MODULES_DIRS[1])
     }
 }
 
@@ -729,8 +751,8 @@ fn c_sources(root: &Path, headers: bool) -> Vec<std::path::PathBuf> {
             let path = e.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.extension().is_some_and(|x| x == "c")
-                || (headers && path.extension().is_some_and(|x| x == "h"))
+            } else if path.extension().is_some_and(|x| x == C_SOURCE_EXT)
+                || (headers && path.extension().is_some_and(|x| x == C_HEADER_EXT))
             {
                 files.push(path);
             }
@@ -740,12 +762,12 @@ fn c_sources(root: &Path, headers: bool) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// The shared library tree a module's table can splice macros from.
-/// Kamailio keeps it at `src/lib`; a tree rooted inside `src` has it
-/// alongside `modules`.
+/// The shared library tree a module's table can splice macros from:
+/// the first of [`LIB_DIRS`] that is a directory.
 fn lib_dir(tree_root: &Path) -> Option<std::path::PathBuf> {
-    [tree_root.join("src").join("lib"), tree_root.join("lib")]
-        .into_iter()
+    LIB_DIRS
+        .iter()
+        .map(|d| under(tree_root, d))
         .find(|candidate| candidate.is_dir())
 }
 
@@ -900,7 +922,7 @@ pub fn harvest_tree(tree_root: &Path) -> Vec<ModuleDoc> {
             continue;
         }
         let name = e.file_name().to_string_lossy().into_owned();
-        let readme = e.path().join("README");
+        let readme = e.path().join(MODULE_README);
         if let Some(txt) = read_lossy(&readme)
             && let Ok(mut m) = parse_readme_txt(&name, &txt)
         {
@@ -1702,14 +1724,18 @@ pub struct CoreDocs {
     pub log_levels: Vec<String>,
 }
 
+/// Where a wiki checkout keeps its cookbooks, one `<N.N.x>` directory
+/// per stable release, by path under the checkout's root.
+pub const COOKBOOKS_DIR: &str = "docs/cookbooks";
+
 /// The cookbook directory inside a wiki checkout: either the given
 /// path itself carries `core.md`, or the newest stable
-/// `docs/cookbooks/<N.N.x>` is picked.
+/// `<N.N.x>` under [`COOKBOOKS_DIR`] is picked.
 fn cookbook_dir(wiki_root: &Path) -> Option<PathBuf> {
-    if wiki_root.join("core.md").is_file() {
+    if wiki_root.join(CORE_PAGE).is_file() {
         return Some(wiki_root.to_path_buf());
     }
-    let books = wiki_root.join("docs").join("cookbooks");
+    let books = under(wiki_root, COOKBOOKS_DIR);
     let mut best: Option<((u32, u32), PathBuf)> = None;
     for e in std::fs::read_dir(&books).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -1723,7 +1749,7 @@ fn cookbook_dir(wiki_root: &Path) -> Option<PathBuf> {
         let (Ok(maj), Ok(min)) = (maj.parse::<u32>(), min.parse::<u32>()) else {
             continue;
         };
-        if !e.path().join("core.md").is_file() {
+        if !e.path().join(CORE_PAGE).is_file() {
             continue;
         }
         if best.as_ref().is_none_or(|(v, _)| (maj, min) > *v) {
@@ -2133,8 +2159,8 @@ pub const WIKI_PAGES: &[&str] = &[CORE_PAGE, PVARS_PAGE];
 const GRAMMAR: &str = "src/core/cfg.y";
 const LEXER: &str = "src/core/cfg.lex";
 
-/// Every file under a source tree's root, outside the module
-/// directories, that the harvest reads. [`tree_fingerprint`] stats
+/// Every file under a source tree's root that the harvest reads by
+/// name, besides the module READMEs. [`tree_fingerprint`] stats
 /// each one, and the harvest reads them only through
 /// `read_tree_file`, which refuses, in a debug build, a file this
 /// list does not hold.
@@ -2179,11 +2205,12 @@ fn file_stamp(p: &Path) -> (u64, u128) {
 }
 
 /// A change-detector for a harvest: a manifest of every file the
-/// harvest reads — each module's `README` (size + mtime; module
-/// directories without one still contribute an entry, so additions
-/// and removals register), each module's C sources and headers, the
-/// headers under the tree's `lib` directory, [`TREE_FILES`] and the
-/// [`WIKI_PAGES`] — plus the canonical roots and
+/// harvest reads — each module's [`MODULE_README`] (size + mtime;
+/// module directories without one still contribute an entry, so
+/// additions and removals register), each module's C sources and
+/// headers, the C sources and headers under the tree's library
+/// directory ([`LIB_DIRS`]), [`TREE_FILES`] and the [`WIKI_PAGES`] —
+/// plus the canonical roots and
 /// [`CACHE_SCHEMA_VERSION`], hashed. Editing a harvested file's
 /// CONTENT invalidates even though no directory mtime moves.
 pub fn tree_fingerprint(tree_root: &Path, wiki_root: Option<&Path>) -> String {
@@ -2205,7 +2232,7 @@ pub fn tree_fingerprint(tree_root: &Path, wiki_root: Option<&Path>) -> String {
                 continue;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            entries.push(stamp(&name, &e.path().join("README")));
+            entries.push(stamp(&name, &e.path().join(MODULE_README)));
             // the parameter tables and function aliases come from here
             sources.extend(c_sources(&e.path(), true));
         }

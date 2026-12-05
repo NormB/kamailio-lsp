@@ -177,14 +177,32 @@ exceeds it is killed and reported via a client log message.
 Harvest results are cached per (source tree, wiki) pair under
 `$XDG_CACHE_HOME/kamailio-lsp` (or `~/.cache/kamailio-lsp`), keyed by
 a fingerprint of the canonical paths plus a manifest of every file
-the harvest reads — each module's `README` and the wiki cookbook
-pages, by size and modification time — folded together with a cache
-schema version. Adding, removing, or **editing** a module README or
-cookbook page invalidates the cache automatically; cache format
-changes invalidate via the schema version. The readiness log message
-says `, cached` on a hit. Override the location with the
-`KAMAILIO_LSP_CACHE_DIR` environment variable (env-only knob);
-deleting the directory also forces a re-harvest.
+the harvest reads, by size and modification time, folded together
+with a cache schema version. From the source tree (`kamailioSrc`),
+by path under its root:
+
+- each module's `src/modules/*/README` (or `modules/*/README` in a
+  tree rooted at `src/`);
+- each module's C sources and headers (`*.c` and `*.h`, at any depth
+  under the module's directory), where its parameter tables and
+  function aliases are read from;
+- the C sources and headers under `src/lib/` (or `lib/`), where the
+  parameter-table macros some modules use are defined;
+- the grammar `src/core/cfg.y` and the lexer `src/core/cfg.lex`,
+  which decide the core names and socket syntax the configuration
+  language accepts;
+- `src/modules/xlog/xlog.c`, where the log-level names are read from.
+
+From the wiki checkout (`kamailioWiki`): the cookbook pages `core.md`
+and `pseudovariables.md`, in the newest stable
+`docs/cookbooks/<N.N.x>/` directory, or in the given directory itself
+when it holds `core.md`.
+
+Adding, removing, or **editing** any of these files invalidates the
+cache automatically; cache format changes invalidate via the schema
+version. The readiness log message says `, cached` on a hit. Override
+the location with the `KAMAILIO_LSP_CACHE_DIR` environment variable
+(env-only knob); deleting the directory also forces a re-harvest.
 
 During the harvest the server reports progress via LSP
 `workDoneProgress` (clients that advertise
@@ -363,11 +381,11 @@ the wiki checkout (`kamailioWiki`).
 
 #### Completion looks stale after I updated the source tree
 
-The cache fingerprint watches every harvested file's size and mtime,
-so editing a module `README` or a cookbook page re-harvests on the
-next start. If something still looks stale (e.g. a tool rewrote a
-file preserving both size and mtime), delete the cache directory
-(see Caching) to force a re-harvest.
+The cache fingerprint watches the size and mtime of every file listed
+under Caching, so editing any of them re-harvests on the next start.
+If something still looks stale (e.g. a tool rewrote a file preserving
+both size and mtime), delete the cache directory (see Caching) to
+force a re-harvest.
 
 #### The checker complains it cannot find modules
 
