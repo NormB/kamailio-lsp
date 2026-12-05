@@ -84,14 +84,15 @@ fn the_provenance_note_names_its_catalogue_and_release() {
     assert!(note.contains("kamailioSrc"), "{note:?}");
 }
 
-/// The freshness gate: the vendored file must still equal a harvest of
-/// every pinned tree it claims to cover.
+/// The freshness gate: the vendored file must still equal what the
+/// generator makes of every pinned tree it claims to cover.
 ///
 /// `versioned_catalog_test.rs` proves that base-plus-deltas is a
 /// lossless encoding, building one from the trees at test time. That
 /// says nothing about the file actually SHIPPED — which is what a
 /// user gets, and what goes stale. This reads the vendored file and
-/// holds it against every release it names.
+/// holds it, whole, against [`catalog::vendor_versioned`], the function
+/// the generator prints.
 ///
 /// Regenerate with
 /// `cargo run --example gen_versioned_catalog -- $(echo "$KAMAILIO_LSP_TEST_TREES" | tr , " ") > src/modules_builtin.json`.
@@ -116,11 +117,11 @@ fn the_vendored_module_catalogue_matches_a_fresh_harvest_of_every_pinned_tree() 
         "the vendored catalogue covers different releases than the proof environment provides"
     );
 
-    for (version, tree) in &trees {
-        let mut fresh = catalog::harvest_tree(tree);
-        // the vendored file is stored canonically; a harvest must be
-        // put in the same order before equality means anything
-        catalog::canonicalize(&mut fresh);
+    let fresh = catalog::vendor_versioned(&trees).expect("every pinned tree vendors");
+    for (version, _) in &trees {
+        let made = fresh
+            .at(version)
+            .unwrap_or_else(|| panic!("{version} must resolve from a fresh vendoring"));
         let got = vendored
             .at(version)
             .unwrap_or_else(|| panic!("{version} must resolve from the vendored file"));
@@ -130,10 +131,10 @@ fn the_vendored_module_catalogue_matches_a_fresh_harvest_of_every_pinned_tree() 
         };
         assert_eq!(
             names(&got),
-            names(&fresh),
+            names(&made),
             "{version}: vendored modules differ from the pinned tree — regenerate"
         );
-        for (a, b) in got.iter().zip(fresh.iter()) {
+        for (a, b) in got.iter().zip(made.iter()) {
             assert_eq!(
                 a, b,
                 "{version}: module '{}' differs from the pinned tree — regenerate",
@@ -141,6 +142,13 @@ fn the_vendored_module_catalogue_matches_a_fresh_harvest_of_every_pinned_tree() 
             );
         }
     }
+    // and the encoding itself, deltas included, is what the generator
+    // writes: entries equal after reconstruction could still be stored
+    // differently
+    assert_eq!(
+        vendored, &fresh,
+        "the vendored file is not what the generator writes — regenerate"
+    );
 }
 
 /// Parameters the harvester used to throw away.

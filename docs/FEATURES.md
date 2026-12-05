@@ -77,11 +77,22 @@ is a call, not a parameter. Where no page describes a name at all,
 it is still offered with a note saying the cookbook is silent,
 because offering nothing claims it does not exist.
 
-Hovering a core parameter shows its description and the cookbook's
-worked example — the example is where the form is. The default is
-already part of the description here, because this cookbook writes it
-into the first paragraph ("Default value is 8." in `children`) rather
-than on a line of its own.
+With a `kamailioWiki` checkout configured, hovering a core parameter
+shows its description and the cookbook's worked example — the example
+is where the form is. The default is already part of the description
+here, because this cookbook writes it into the first paragraph
+("Default value is 8." in `children`) rather than on a line of its
+own.
+
+Without a configured tree or wiki, hover and completion use the
+built-in catalogue. An entry there shows its name, its type or
+signature, and a **documentation** link to its section of the
+upstream page: the module documentation on kamailio.org for the
+release in use, or the kamailio-wiki cookbook for core entries. A
+pseudo-variable links the cookbook's pseudo-variables page. The
+built-in catalogue holds no description text; an entry the
+documentation does not describe still says where it comes from (the
+module's C table, an alias, or the grammar).
 
 On a `listen =` line the modifiers after the address hover, and
 inside a `socket = { ... }` block its attributes do. The two are

@@ -15,6 +15,8 @@ fn one_module() -> Vec<ModuleDoc> {
             name: "amqp_consumer_ack_timeout_sec".to_string(),
             detail: "int".to_string(),
             doc: String::new(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         functions: Vec::new(),
     }]

@@ -19,14 +19,17 @@ extension and it just works.
   - `modparam("tm", "` → tm's parameters, with their documentation
   - inside a route → exported functions of the modules you loaded,
     plus core functions, parameters, route names, and keywords
-  - `$` → pseudo-variables (`$ru`, `$si`, …) with descriptions
+  - `$` → pseudo-variables (`$ru`, `$si`, …)
   - `include_file "` → the configuration files and directories where
     Kamailio opens the path: the main config's directory, then the
     including file's
   - functions insert as snippets — the cursor lands between the
     parentheses
 - **Hover documentation** for functions, parameters, modules, and
-  pseudo-variables, harvested from Kamailio's own docs.
+  pseudo-variables, harvested from the Kamailio source tree and
+  kamailio-wiki checkout you configure. Without them, the built-in
+  catalogue shows the name, type or signature, and a
+  **documentation** link to the entry's upstream page.
 - **Go to definition** — Ctrl+Click `route(NAME)` to jump to its
   definition, even into an `include_file`.
 - **Document symbols** — Ctrl+Shift+O lists every route block with its
@@ -173,6 +176,8 @@ Everything stays on your machine. The extension talks to a local
 server over stdin/stdout: no HTTP client is linked into it, there is
 no telemetry or analytics, and no model is involved — hover and
 completion text is parsed from Kamailio's own documentation on disk.
+A built-in entry's **documentation** link opens kamailio.org only
+when you follow it.
 The only program it runs is your own `kamailio` binary, for `-c`
 diagnostics. Your editor's own telemetry, and any AI extension you
 have installed, are a separate matter from this one.

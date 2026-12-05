@@ -211,16 +211,22 @@ static param_export_t params[] = {
             name: "sl_send_reply".into(),
             detail: "sl_send_reply(code, reason)".into(),
             doc: "Send a stateless reply.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         },
         Item {
             name: "sl_reply_error".into(),
             detail: "sl_reply_error()".into(),
             doc: "Reply with the last internal error.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         },
         Item {
             name: "t_relay".into(),
             detail: "t_relay()".into(),
             doc: "Relay statefully.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         },
     ];
     let got: Vec<(String, String, String)> = function_aliases_from_c(c, &documented)

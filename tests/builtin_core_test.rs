@@ -74,70 +74,85 @@ fn the_provenance_note_names_its_catalogue_and_release() {
     assert!(note.contains("kamailioSrc"), "{note:?}");
 }
 
-/// The freshness gate: the vendored file must still equal a harvest of
-/// the pinned wiki checkout.  Regenerate with
-/// `cargo run --example gen_core_catalog -- <tree> <version>`.
+/// The shipped file as it is stored, before the server gives each
+/// entry its link.
+fn shipped() -> catalog::BuiltinCore {
+    serde_json::from_str(include_str!("../src/core_builtin.json"))
+        .expect("the vendored core catalogue parses")
+}
+
+/// What the generator makes of the pinned inputs: the wiki checkout
+/// and the source tree, whose grammar says what core accepts.
+fn fresh() -> catalog::BuiltinCore {
+    let wiki = common::required_env("KAMAILIO_LSP_TEST_WIKI");
+    let src = common::required_env("KAMAILIO_LSP_TEST_TREE");
+    catalog::vendor_core(
+        std::path::Path::new(&wiki),
+        &shipped().version,
+        Some(std::path::Path::new(&src)),
+    )
+}
+
+/// The freshness gate: the vendored file must still equal what the
+/// generator makes of the pinned wiki checkout and source tree.
+/// Regenerate with
+/// `cargo run --example gen_core_catalog -- "$KAMAILIO_LSP_TEST_WIKI" 6.1.x "$KAMAILIO_LSP_TEST_TREE" > src/core_builtin.json`.
 #[test]
 fn the_vendored_catalogue_matches_a_fresh_harvest_of_the_pinned_tree() {
     // The vendored catalogue is built from BOTH pinned inputs — the
-    // wiki for the text and the source tree for what the grammar
+    // wiki for the headings and the source tree for what the grammar
     // accepts — so a fresh harvest for comparison must use both, in
     // the same order the generator does. Comparing against the wiki
     // alone reports every grammar-derived name as drift.
-    let wiki = common::required_env("KAMAILIO_LSP_TEST_WIKI");
-    let src = common::required_env("KAMAILIO_LSP_TEST_TREE");
-    let mut fresh = catalog::harvest_core(std::path::Path::new(&wiki));
-    let (attrs, mods) =
-        catalog::harvest_socket_syntax(std::path::Path::new(&src), std::path::Path::new(&wiki));
-    fresh.socket_attrs = attrs;
-    fresh.listen_modifiers = mods;
-    catalog::reconcile_with_tree(&mut fresh, std::path::Path::new(&src));
-    let fresh = fresh;
-    let b = catalog::builtin_core();
+    let fresh = fresh();
+    let b = shipped();
     let names = |v: &[catalog::Item]| -> Vec<String> { v.iter().map(|i| i.name.clone()).collect() };
     assert_eq!(
         names(&b.core.params),
-        names(&fresh.params),
+        names(&fresh.core.params),
         "vendored core params differ from the pinned tree — regenerate"
     );
     assert_eq!(
         names(&b.core.functions),
-        names(&fresh.functions),
+        names(&fresh.core.functions),
         "vendored core functions differ from the pinned tree — regenerate"
     );
     assert_eq!(
         names(&b.core.pvars),
-        names(&fresh.pvars),
+        names(&fresh.core.pvars),
         "vendored core pvars differ from the pinned tree — regenerate"
     );
 }
 
-/// Owed 1/2: the vendored catalogue must match in its TEXT, not just
-/// its names.
+/// Owed 1/2: the vendored catalogue must match in what it says of
+/// each entry, not just its names.
 ///
-/// The drift gate above compares names. The regression that dropped
-/// every worked example from every hover — 285 documented, none
-/// arriving — changed no name at all, so that gate would have passed
-/// it without a murmur. Names are the cheap half of a catalogue; the
-/// text is what a reader is actually shown.
+/// The drift gate above compares names. A regression that changed
+/// every detail or every link would change no name at all, so that
+/// gate would pass it without a murmur.
 #[test]
 fn the_vendored_catalogue_matches_a_fresh_harvest_in_its_text_too() {
-    let wiki = common::required_env("KAMAILIO_LSP_TEST_WIKI");
-    let src = common::required_env("KAMAILIO_LSP_TEST_TREE");
-    let mut fresh = catalog::harvest_core(std::path::Path::new(&wiki));
-    let (attrs, mods) =
-        catalog::harvest_socket_syntax(std::path::Path::new(&src), std::path::Path::new(&wiki));
-    fresh.socket_attrs = attrs;
-    fresh.listen_modifiers = mods;
-    catalog::reconcile_with_tree(&mut fresh, std::path::Path::new(&src));
-    let b = catalog::builtin_core();
+    let fresh = fresh();
+    let b = shipped();
 
     let mut differ: Vec<String> = Vec::new();
     let mut compared = 0usize;
     for (what, shipped, harvested) in [
-        ("params", &b.core.params, &fresh.params),
-        ("functions", &b.core.functions, &fresh.functions),
-        ("pvars", &b.core.pvars, &fresh.pvars),
+        ("params", &b.core.params, &fresh.core.params),
+        ("functions", &b.core.functions, &fresh.core.functions),
+        ("pvars", &b.core.pvars, &fresh.core.pvars),
+        ("routes", &b.core.routes, &fresh.core.routes),
+        ("statements", &b.core.statements, &fresh.core.statements),
+        (
+            "socket_attrs",
+            &b.core.socket_attrs,
+            &fresh.core.socket_attrs,
+        ),
+        (
+            "listen_modifiers",
+            &b.core.listen_modifiers,
+            &fresh.core.listen_modifiers,
+        ),
     ] {
         compared += shipped
             .iter()
@@ -149,26 +164,32 @@ fn the_vendored_catalogue_matches_a_fresh_harvest_in_its_text_too() {
     assert!(compared > 400, "only {compared} entries compared");
     assert!(
         differ.is_empty(),
-        "vendored text differs from the pinned inputs — regenerate. This is the \
+        "vendored entries differ from the pinned inputs — regenerate. This is the \
          half the name comparison cannot see: {differ:?}"
     );
 }
 
-/// The entries whose text differs between the shipped and the
-/// harvested list, as `what/name`, paired by name: an entry on one
-/// side only is reported once, and does not shift the others.
+/// The entries whose detail, text or anchor differs between the
+/// shipped and the harvested list, as `what/name`, paired by name: an
+/// entry on one side only is reported once, and does not shift the
+/// others.
 fn text_differences(
     what: &str,
     shipped: &[catalog::Item],
     harvested: &[catalog::Item],
 ) -> Vec<String> {
-    let by_name =
-        |items: &[catalog::Item]| -> std::collections::BTreeMap<String, (String, String)> {
-            items
-                .iter()
-                .map(|i| (i.name.clone(), (i.detail.clone(), i.doc.clone())))
-                .collect()
-        };
+    type Said = (String, String, String);
+    let by_name = |items: &[catalog::Item]| -> std::collections::BTreeMap<String, Said> {
+        items
+            .iter()
+            .map(|i| {
+                (
+                    i.name.clone(),
+                    (i.detail.clone(), i.doc.clone(), i.anchor.clone()),
+                )
+            })
+            .collect()
+    };
     let (s, h) = (by_name(shipped), by_name(harvested));
     let names: std::collections::BTreeSet<&String> = s.keys().chain(h.keys()).collect();
     names
@@ -185,32 +206,35 @@ fn text_differences(
 /// named 44 parameters, of which only that one had changed.
 #[test]
 fn an_inserted_entry_is_the_only_difference_reported() {
-    let item = |name: &str, doc: &str| catalog::Item {
+    let item = |name: &str, anchor: &str| catalog::Item {
         name: name.to_string(),
         detail: "core parameter".to_string(),
-        doc: doc.to_string(),
+        doc: String::new(),
+        anchor: anchor.to_string(),
+        source: kamailio_lsp::catalog::Source::Documented,
     };
-    let shipped = vec![item("a", "A"), item("c", "C"), item("d", "D")];
+    let shipped = vec![item("a", "a"), item("c", "c"), item("d", "d")];
     let harvested = vec![
-        item("a", "A"),
-        item("b", "B"),
-        item("c", "C"),
-        item("d", "D"),
+        item("a", "a"),
+        item("b", "b"),
+        item("c", "c"),
+        item("d", "d"),
     ];
     assert_eq!(
         text_differences("params", &shipped, &harvested),
         vec!["params/b"]
     );
 
-    // and a real text change is still reported, by name
-    let changed = vec![item("a", "A"), item("c", "changed"), item("d", "D")];
+    // and a real change is still reported, by name
+    let changed = vec![item("a", "a"), item("c", "c_1"), item("d", "d")];
     assert_eq!(
         text_differences("params", &shipped, &changed),
         vec!["params/c"]
     );
 }
 
-/// Owed 2/2: the gate must cover every field it ships.
+/// Owed 2/2: the gate must cover every field it ships, and the file
+/// must be exactly what the generator writes.
 ///
 /// It compared three of the eight. Routes, statements, the two socket
 /// syntaxes and the log levels were vendored and never held against
@@ -218,26 +242,22 @@ fn an_inserted_entry_is_the_only_difference_reported() {
 /// in the suite would notice.
 #[test]
 fn the_drift_gate_covers_every_field_of_the_catalogue() {
-    let wiki = common::required_env("KAMAILIO_LSP_TEST_WIKI");
-    let src = common::required_env("KAMAILIO_LSP_TEST_TREE");
-    let mut fresh = catalog::harvest_core(std::path::Path::new(&wiki));
-    let (attrs, mods) =
-        catalog::harvest_socket_syntax(std::path::Path::new(&src), std::path::Path::new(&wiki));
-    fresh.socket_attrs = attrs;
-    fresh.listen_modifiers = mods;
-    fresh.log_levels = catalog::harvest_log_levels(std::path::Path::new(&src));
-    catalog::reconcile_with_tree(&mut fresh, std::path::Path::new(&src));
-    let b = catalog::builtin_core();
+    let fresh = fresh();
+    let b = shipped();
 
     let names = |v: &[catalog::Item]| -> Vec<String> { v.iter().map(|i| i.name.clone()).collect() };
     for (what, shipped, harvested) in [
-        ("routes", &b.core.routes, &fresh.routes),
-        ("statements", &b.core.statements, &fresh.statements),
-        ("socket_attrs", &b.core.socket_attrs, &fresh.socket_attrs),
+        ("routes", &b.core.routes, &fresh.core.routes),
+        ("statements", &b.core.statements, &fresh.core.statements),
+        (
+            "socket_attrs",
+            &b.core.socket_attrs,
+            &fresh.core.socket_attrs,
+        ),
         (
             "listen_modifiers",
             &b.core.listen_modifiers,
-            &fresh.listen_modifiers,
+            &fresh.core.listen_modifiers,
         ),
     ] {
         // POSITIVE CONTROL: a field that harvests empty would make
@@ -249,9 +269,18 @@ fn the_drift_gate_covers_every_field_of_the_catalogue() {
             "vendored {what} differ from the pinned inputs — regenerate"
         );
     }
-    assert!(!fresh.log_levels.is_empty(), "log_levels harvested empty");
+    assert!(
+        !fresh.core.log_levels.is_empty(),
+        "log_levels harvested empty"
+    );
     assert_eq!(
-        b.core.log_levels, fresh.log_levels,
+        b.core.log_levels, fresh.core.log_levels,
         "vendored log levels differ from the pinned tree — regenerate"
+    );
+    let pretty = serde_json::to_string_pretty(&fresh).expect("the catalogue serializes");
+    assert_eq!(
+        include_str!("../src/core_builtin.json").trim_end(),
+        pretty,
+        "src/core_builtin.json is not what the generator writes — regenerate"
     );
 }

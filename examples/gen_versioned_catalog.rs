@@ -9,6 +9,10 @@
 //! trees need only to be checked out — nothing is built, because the
 //! catalogue is harvested from source files alone.
 //!
+//! What it prints is `catalog::vendor_versioned`: names, types,
+//! signatures and the anchor of each item's upstream section, and no
+//! description text.
+//!
 //! `scripts/proof-env.sh` provisions exactly these trees and exports
 //! them as `KAMAILIO_LSP_TEST_TREES` in this same `<version>=<path>`
 //! form, so the vendored file and the suite that checks it derive from
@@ -22,38 +26,20 @@ fn main() {
         );
         std::process::exit(2);
     }
-
-    let mut harvests: Vec<(String, Vec<kamailio_lsp::catalog::ModuleDoc>)> = Vec::new();
+    let mut trees = Vec::new();
     for arg in &args {
         let Some((version, tree)) = arg.split_once('=') else {
             eprintln!("expected <version>=<tree>, got '{arg}'");
             std::process::exit(2);
         };
-        let mut modules = kamailio_lsp::catalog::harvest_tree(std::path::Path::new(tree));
-        if modules.is_empty() {
-            eprintln!("'{tree}' yields no module documentation");
+        trees.push((version.to_string(), std::path::PathBuf::from(tree)));
+    }
+    let out = match kamailio_lsp::catalog::vendor_versioned(&trees) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("{e}");
             std::process::exit(2);
         }
-        // the delta is only meaningful over a canonical order
-        kamailio_lsp::catalog::canonicalize(&mut modules);
-        eprintln!(
-            "{version}: {} modules, {} parameters",
-            modules.len(),
-            modules.iter().map(|m| m.params.len()).sum::<usize>()
-        );
-        harvests.push((version.to_string(), modules));
-    }
-
-    let deltas = harvests
-        .windows(2)
-        .map(|pair| kamailio_lsp::catalog::diff_catalogues(&pair[0].1, &pair[1].1, &pair[1].0))
-        .collect();
-    let out = kamailio_lsp::catalog::VersionedModules {
-        base: kamailio_lsp::catalog::BuiltinModules {
-            version: harvests[0].0.clone(),
-            modules: harvests[0].1.clone(),
-        },
-        deltas,
     };
     println!(
         "{}",
