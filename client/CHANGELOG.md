@@ -2,6 +2,19 @@
 
 All notable changes to the Kamailio Routing Script extension.
 
+## [0.22.7] — 2026-12-05
+
+### Changed
+
+- **Built-in hovers show name, type or signature, and a documentation link.**
+  - Effect: without a configured source tree or wiki, each entry links
+    its upstream page instead of quoting its text.
+  - Effect: a pseudo-variable's detail is the form its heading writes,
+    such as `$branch(name)`.
+  - Do: set `kamailioSrc` and `kamailioWiki` to see the description
+    text in the editor.
+  - Docs: [Hover, go to definition, document symbols](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#hover-go-to-definition-document-symbols).
+
 ## [0.22.6] — 2026-12-04
 
 ### Changed
