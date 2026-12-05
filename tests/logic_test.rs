@@ -11,11 +11,15 @@ fn catalog() -> Vec<ModuleDoc> {
                 name: "fr_timer".into(),
                 detail: "integer".into(),
                 doc: "Final response timer.".into(),
+                anchor: String::new(),
+                source: kamailio_lsp::catalog::Source::Documented,
             }],
             functions: vec![Item {
                 name: "t_relay".into(),
                 detail: "t_relay([host, port])".into(),
                 doc: "Relay statefully.".into(),
+                anchor: String::new(),
+                source: kamailio_lsp::catalog::Source::Documented,
             }],
         },
         ModuleDoc {
@@ -24,11 +28,15 @@ fn catalog() -> Vec<ModuleDoc> {
                 name: "htable".into(),
                 detail: "string".into(),
                 doc: "Hash table declaration.".into(),
+                anchor: String::new(),
+                source: kamailio_lsp::catalog::Source::Documented,
             }],
             functions: vec![Item {
                 name: "sht_lock".into(),
                 detail: "sht_lock(htable=>key)".into(),
                 doc: "Locks a slot.".into(),
+                anchor: String::new(),
+                source: kamailio_lsp::catalog::Source::Documented,
             }],
         },
     ]
@@ -127,36 +135,50 @@ fn core() -> kamailio_lsp::catalog::CoreDocs {
             name: "force_rport".into(),
             detail: "force_rport()".into(),
             doc: "Forces rport handling.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         params: vec![Item {
             name: "advertised_address".into(),
             detail: "Core parameters".into(),
             doc: "Address advertised in Via.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         pvars: vec![Item {
             name: "$ru".into(),
             detail: "Request URI".into(),
             doc: "The full request URI.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         routes: vec![Item {
             name: "request_route".into(),
             detail: "routing block".into(),
             doc: "Executed for each SIP request.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         statements: vec![Item {
             name: "if".into(),
             detail: "control statement".into(),
             doc: "Chooses between two paths.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         socket_attrs: vec![Item {
             name: "bind".into(),
             detail: "socket attribute".into(),
             doc: "The address to listen on.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         listen_modifiers: vec![Item {
             name: "advertise".into(),
             detail: "listen modifier".into(),
             doc: "The address to advertise.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         log_levels: vec!["L_INFO".into(), "L_DBG".into()],
     }
@@ -284,6 +306,8 @@ fn sig_catalog() -> Vec<ModuleDoc> {
             name: "t_relay".into(),
             detail: "t_relay([host, port])".into(),
             doc: "Relays the request.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
     }]
 }
@@ -341,6 +365,8 @@ fn signature_at_finds_active_parameter() {
             name: "xlog".into(),
             detail: "xlog([level], format)".into(),
             doc: String::new(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         ..Default::default()
     };
@@ -375,6 +401,8 @@ fn completions_dedup_prefers_richer_items() {
             name: "exit".into(),
             detail: "exit".into(),
             doc: "Stops execution.".into(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
         ..Default::default()
     };
@@ -1501,6 +1529,8 @@ fn a_module_documenting_nothing_at_all_stays_silent() {
             name: "search".into(),
             detail: String::new(),
             doc: String::new(),
+            anchor: String::new(),
+            source: kamailio_lsp::catalog::Source::Documented,
         }],
     }];
     assert_eq!(

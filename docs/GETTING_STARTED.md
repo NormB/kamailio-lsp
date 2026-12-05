@@ -226,7 +226,7 @@ bottom-right status bar (it will say **Plain Text**) and pick
 | A huge folder: includes stop being recognised | The scan behind this stops at 500 `.cfg` files and says so in **View → Output → Kamailio LSP**. Open a folder closer to your configuration instead of the whole tree. |
 | No red squiggles | Set **Kamailio Path** (step above), save the file, and make sure you trusted the folder. |
 | Squiggles on a correct file | The checker uses *your* Kamailio version — a config written for another version can legitimately fail. |
-| Completion has no documentation | Core and module entries both carry built-in documentation, so an entry with none is one the pinned version does not document: set **Kamailio Src** (and **Kamailio Wiki**) to sources matching your build. |
+| Completion and hover show only a **documentation** link | That is the built-in catalogue: it holds names, types and signatures, and links each entry to its upstream page. For the description text in the editor, set **Kamailio Src** (and **Kamailio Wiki**) to sources matching your build. |
 | A module I have is not offered | The built-in list is what 6.1.5 documents, not what you compiled. Set **Kamailio Src** to your own tree. |
 | Still stuck | **View → Output**, pick **Kamailio LSP** in the dropdown — the server explains what it is doing (e.g. "ready (255 documented modules, 65 core functions, core docs built in from 6.1.x, module docs built in from 6.1.5)"). |
 

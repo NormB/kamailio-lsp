@@ -12,7 +12,7 @@ configuration file language (`kamailio.cfg`).
 | **Diagnostics** | Runs `kamailio -c --all-errors -Y <tmpdir> -f <file>` on open/save and maps the parser's errors (line, column, column ranges, multi-line spans) to LSP diagnostics — full-fidelity, version-exact semantic validation by the real parser. A fast analyzer layer warns between saves (debounced on change): undefined `route()` targets and duplicate route definitions. |
 | **Completion** | Context-sensitive: module names after `loadmodule "` / `modparam("`, the module's parameters inside the second `modparam` argument, exported functions of *loaded* modules plus core functions/parameters, route names inside `route(` and in route bodies, keywords, pseudo-variables after `$` (replacing the typed token), and file and directory names inside `include_file "` / `import_file "`, where Kamailio opens the path. Duplicate labels collapse; `include_file`/`import_file` closures count. |
 | **Signature help** | The innermost unclosed call's signature with the active parameter, on `(` and `,`. |
-| **Hover** | Documentation for module functions, parameters, and modules, harvested from Kamailio's own docs. |
+| **Hover** | Documentation for module functions, parameters, and modules, harvested from the Kamailio source tree and kamailio-wiki checkout you configure; without them, the built-in catalogue shows the name, type or signature, and a link to the upstream documentation page. |
 | **Go to definition** | `route(NAME)` references resolve to their `route[NAME]` block — in this file or any included file. |
 | **References / rename / highlights** | Every call site + definition of a route name, including the `t_on_failure`/`t_on_reply`/`t_on_branch` strings that arm failure, onreply and branch routes and a `#!define` that aliases a route; rename rewrites them all (charset-gated, quoted call sites handled) and refuses a name that is already defined. `prepareRename` blocks F2 off-symbol and pre-selects the name. |
 | **Document symbols** | All route blocks (`request_route`, `route[...]`, `failure_route[...]`, `event_route[...]`, …) with full block extents and the route name as the selection; the `if`/`else`/`switch`/`while` blocks inside a route nest under it; `loadmodule`, `modparam`, top-level parameters and `#!define`d names are listed too. |
@@ -44,11 +44,16 @@ module docs from the generated plain-text `README` in every
 core-language docs (parameters, functions, pseudo-variables) from a
 [kamailio-wiki](https://github.com/kamailio/kamailio-wiki) checkout
 (`docs/cookbooks/<version>/` — the newest stable cookbook is picked).
+With neither configured, the built-in catalogue answers instead. It
+holds names, types, signatures and, for each entry, a link to its
+section of the upstream page: the module documentation on
+kamailio.org for the release in use, or the kamailio-wiki cookbook.
+It holds no description text.
 
 Version-proven against **Kamailio 6.1.5**: the proof suite runs
 against the 6.1.5 source tree, a binary built from it, and a
-kamailio-wiki checkout whose newest stable cookbook (`6.1.x`) supplies
-the core docs
+kamailio-wiki checkout, at the commit `scripts/proof-env.sh` pins,
+whose newest stable cookbook (`6.1.x`) supplies the core docs
 (`KAMAILIO_LSP_TEST_TREE`/`KAMAILIO_LSP_TEST_BIN`/`KAMAILIO_LSP_TEST_WIKI`).
 For **6.0.8** and **5.8.8** only the built-in module catalogue is
 proven: the suite harvests each release's source tree and checks that

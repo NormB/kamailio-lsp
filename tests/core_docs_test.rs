@@ -149,7 +149,8 @@ fn parses_pvars_with_escapes_args_and_dedup() {
     let names: Vec<&str> = vars.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, vec!["$_s", "$ru", "$avp", "$sht"]);
     let ru = &vars[1];
-    assert_eq!(ru.detail, "Request URI");
+    // the detail is the form the heading writes, not its label
+    assert_eq!(ru.detail, "$ru");
     assert!(ru.doc.contains("reference to request's URI"));
     // the argument form survives in the detail of parameterized pvars
     assert_eq!(vars[3].detail, "$sht(htable=>key)");

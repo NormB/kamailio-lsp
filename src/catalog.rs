@@ -44,8 +44,74 @@ pub struct Item {
     pub name: String,
     /// Human detail: the param type (`integer`) or function signature.
     pub detail: String,
-    /// First documentation paragraph, whitespace-collapsed.
+    /// What a hover shows under the detail. A harvest of a configured
+    /// tree or wiki fills it with the first documentation paragraph,
+    /// whitespace-collapsed, or with [`source_note`] for an entry no
+    /// documentation describes. The vendored catalogues store none:
+    /// the built-in loaders fill it with that note and a link to the
+    /// upstream page ([`builtin_modules_at`], [`builtin_core`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub doc: String,
+    /// The fragment id of the item's section on its upstream
+    /// documentation page, or empty when that section has no stable
+    /// one: a docbook `id` for a module item, a heading slug for a
+    /// core item.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub anchor: String,
+    /// Where the entry comes from when the documentation does not
+    /// describe it.
+    #[serde(default, skip_serializing_if = "Source::is_documented")]
+    pub source: Source,
+}
+
+/// Where a catalogue entry comes from.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// A README heading or a cookbook section.
+    #[default]
+    Documented,
+    /// A parameter a module's C `param_export_t` table exports and its
+    /// README does not document.
+    CTable,
+    /// A function name a module's C export table gives the handler of
+    /// a documented function, with the same parameter count.
+    Alias {
+        /// The documented function.
+        of: String,
+        /// The parameter count both entries export.
+        params: String,
+    },
+    /// A name the core grammar accepts that the cookbook does not
+    /// describe.
+    Grammar,
+}
+
+impl Source {
+    fn is_documented(&self) -> bool {
+        *self == Self::Documented
+    }
+}
+
+/// What can be said of an entry the documentation does not describe:
+/// where it comes from. `module` names the module of a module entry.
+/// The harvest and the built-in loaders both write it from here, so a
+/// configured tree and the vendored catalogue say the same thing.
+pub fn source_note(item: &Item, module: &str) -> Option<String> {
+    match &item.source {
+        Source::Documented => None,
+        Source::CTable => Some(format!(
+            "Exported by `{module}`; not documented in the module README."
+        )),
+        Source::Alias { of, params } => Some(format!(
+            "Alias of `{of}`: the C sources export both names with the same handler \
+             and {params} parameters."
+        )),
+        Source::Grammar => Some(format!(
+            "The grammar accepts `{}`. The cookbook does not describe it.",
+            item.name
+        )),
+    }
 }
 
 /// The harvested documentation of one Kamailio module.
@@ -143,6 +209,24 @@ fn function_heading_name(title: &str) -> Option<&str> {
 
 fn heading_is_item(title: &str) -> bool {
     title.contains('(') || split_bare_type(title).is_some()
+}
+
+/// The name and type a Parameters-section heading gives: `name
+/// (type)`, `name(type)` (presence writes `db_url(str)` unspaced) and
+/// `name type` (ims_qos writes no parentheses at all). The README
+/// harvest and the docbook anchor match read headings through this
+/// one rule, so a title names the same parameter in both.
+fn param_heading(title: &str) -> (String, String) {
+    match title.split_once('(') {
+        Some((n, rest)) => (
+            n.trim().to_string(),
+            rest.trim_end_matches(')').trim().to_string(),
+        ),
+        None => match split_bare_type(title) {
+            Some((n, ty)) => (n.to_string(), ty.to_string()),
+            None => (title.to_string(), String::new()),
+        },
+    }
 }
 
 /// The README's lines, with each heading whose title lynx wrapped onto
@@ -248,7 +332,13 @@ pub fn parse_readme_txt(module: &str, txt: &str) -> Result<ModuleDoc, String> {
                     .collect::<Vec<_>>()
                     .join(" "),
             );
-            let it = Item { name, detail, doc };
+            let it = Item {
+                name,
+                detail,
+                doc,
+                anchor: String::new(),
+                source: Source::Documented,
+            };
             if is_param {
                 out.params.push(it);
             } else {
@@ -349,19 +439,7 @@ pub fn parse_readme_txt(module: &str, txt: &str) -> Result<ModuleDoc, String> {
                 }
                 match section {
                     Section::Params => {
-                        // `name (type)`, `name(type)` (presence writes
-                        // `db_url(str)` unspaced) and `name type`
-                        // (ims_qos writes no parentheses at all)
-                        let (name, detail) = match title.split_once('(') {
-                            Some((n, rest)) => (
-                                n.trim().to_string(),
-                                rest.trim_end_matches(')').trim().to_string(),
-                            ),
-                            None => match split_bare_type(title) {
-                                Some((n, ty)) => (n.to_string(), ty.to_string()),
-                                None => (title.to_string(), String::new()),
-                            },
-                        };
+                        let (name, detail) = param_heading(title);
                         cur = Some((true, name, detail, Vec::new(), false));
                     }
                     Section::Functions => {
@@ -855,15 +933,24 @@ pub fn function_aliases_from_c(c_src: &str, documented: &[Item]) -> Vec<Item> {
             Some(rest) => format!("{name}{rest}"),
             None => name.to_string(),
         };
-        out.push(Item {
+        let mut alias = Item {
             name: name.to_string(),
             detail,
-            doc: format!(
-                "Alias of `{}`: the C sources export both names with the same handler \
-                 and {count} parameters. {}",
-                of.name, of.doc
-            ),
-        });
+            doc: String::new(),
+            // an alias has no section of its own; it is documented in
+            // the section of the function it shares a handler with
+            anchor: of.anchor.clone(),
+            source: Source::Alias {
+                of: of.name.clone(),
+                params: (*count).to_string(),
+            },
+        };
+        // the note, then what the function it aliases says
+        alias.doc = match source_note(&alias, "") {
+            Some(note) if !of.doc.is_empty() => format!("{note} {}", of.doc),
+            note => note.unwrap_or_default(),
+        };
+        out.push(alias);
     }
     out
 }
@@ -902,16 +989,31 @@ fn reconcile_params_with_c(doc: &mut ModuleDoc, module_dir: &Path, tree_root: &P
         if doc.params.iter().any(|p| p.name == name) {
             continue;
         }
-        doc.params.push(Item {
+        let mut item = Item {
             name,
             detail: String::new(),
-            doc: format!("Exported by `{module}`; not documented in the module README."),
-        });
+            doc: String::new(),
+            anchor: String::new(),
+            source: Source::CTable,
+        };
+        item.doc = source_note(&item, &module).unwrap_or_default();
+        doc.params.push(item);
     }
 }
 
 /// Harvest every module's `README` under a Kamailio source tree.
 pub fn harvest_tree(tree_root: &Path) -> Vec<ModuleDoc> {
+    harvest_modules(tree_root, false)
+}
+
+/// Harvest every module's `README`, and with `anchors` the id of each
+/// item's section in the module's docbook sources (`doc/*.xml`).
+///
+/// Only the vendoring asks for anchors: a configured tree's hover
+/// shows the README's own text, and the files read for anchors are
+/// then not read at all, so the harvest cache keyed on what the
+/// harvest reads is unaffected.
+fn harvest_modules(tree_root: &Path, anchors: bool) -> Vec<ModuleDoc> {
     let mut out = Vec::new();
     let modules = modules_dir(tree_root);
     let Ok(entries) = std::fs::read_dir(&modules) else {
@@ -926,6 +1028,10 @@ pub fn harvest_tree(tree_root: &Path) -> Vec<ModuleDoc> {
         if let Some(txt) = read_lossy(&readme)
             && let Ok(mut m) = parse_readme_txt(&name, &txt)
         {
+            if anchors {
+                // before the aliases, which take their function's anchor
+                attach_docbook_anchors(&mut m, &e.path());
+            }
             reconcile_params_with_c(&mut m, &e.path(), tree_root);
             reconcile_function_aliases(&mut m, &e.path());
             out.push(m);
@@ -935,20 +1041,248 @@ pub fn harvest_tree(tree_root: &Path) -> Vec<ModuleDoc> {
     out
 }
 
+/// One `<section>` of a module's docbook sources.
+struct DocbookSection {
+    /// Its `id`, or empty when it has none. Some modules put the id on
+    /// the `<title>` instead; the published HTML does not render that
+    /// one (measured: `mtree.f.mt_match` and `siputils.f.uri_param_any`
+    /// appear on no 6.1.x page), so such a section links the page.
+    id: String,
+    /// The title's text: tags dropped, entities decoded, whitespace
+    /// collapsed — the heading the README shows for it.
+    title: String,
+    /// Whether the nearest enclosing section titled `Parameters` or
+    /// `Functions` (optionally `Exported ...`) is the parameters one
+    /// (`Some(true)`), the functions one (`Some(false)`), or neither.
+    in_params: Option<bool>,
+}
+
+/// The text of a docbook fragment as a reader sees it.
+fn docbook_text(xml: &str) -> String {
+    static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let tag = TAG.get_or_init(|| regex::Regex::new(r"<[^>]*>").expect("a regex literal compiles"));
+    let text = tag
+        .replace_all(xml, "")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Which item list a section title heads, by the README harvest's own
+/// rule: `Parameters` or `Functions`, case-insensitive, with an
+/// optional `Exported ` prefix.
+fn chapter_kind(title: &str) -> Option<bool> {
+    let lowered = title.to_ascii_lowercase();
+    match lowered.strip_prefix("exported ").unwrap_or(&lowered) {
+        "parameters" => Some(true),
+        "functions" => Some(false),
+        _ => None,
+    }
+}
+
+/// Every titled `<section>` of one docbook file, in document order.
+/// Commented-out sections are not sections.
+fn docbook_sections(xml: &str) -> Vec<DocbookSection> {
+    static TOKEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let token = TOKEN.get_or_init(|| {
+        regex::Regex::new(
+            r"(?s)<!--.*?-->|<section\b([^>]*)>|</section\s*>|<title\b[^>]*>(.*?)</title\s*>",
+        )
+        .expect("a regex literal compiles")
+    });
+    let id_attr = ID.get_or_init(|| {
+        regex::Regex::new(r#"\bid\s*=\s*"([^"]*)""#).expect("a regex literal compiles")
+    });
+    let id_of = |attrs: &str| {
+        id_attr
+            .captures(attrs)
+            .map(|c| c[1].to_string())
+            .unwrap_or_default()
+    };
+    // (id, title) of every open section, outermost first
+    let mut open: Vec<(String, Option<String>)> = Vec::new();
+    let mut out = Vec::new();
+    for c in token.captures_iter(xml) {
+        let whole = &c[0];
+        if whole.starts_with("<!--") {
+            continue;
+        }
+        if let Some(attrs) = c.get(1) {
+            open.push((id_of(attrs.as_str()), None));
+        } else if whole.starts_with("</section") {
+            open.pop();
+        } else if let Some((id, title)) = open.last_mut()
+            && title.is_none()
+        {
+            let text = docbook_text(c.get(2).map_or("", |m| m.as_str()));
+            *title = Some(text.clone());
+            let id = id.clone();
+            let in_params = open[..open.len() - 1]
+                .iter()
+                .rev()
+                .find_map(|(_, t)| t.as_deref().and_then(chapter_kind));
+            out.push(DocbookSection {
+                id,
+                title: text,
+                in_params,
+            });
+        }
+    }
+    out
+}
+
+/// The anchor of one harvested item among its module's sections.
+///
+/// A function's README heading is its docbook title, so an exact title
+/// match tells apart the signatures one name is documented under
+/// (`path`'s `add_path()` and `add_path(user)`, each with its own id).
+/// A section of the right list is preferred to one elsewhere with the
+/// same title. The section found may have no id: the item then links
+/// the page, not a neighbour's section.
+fn docbook_anchor(sections: &[DocbookSection], item: &Item, is_param: bool) -> String {
+    let names_it = |s: &&DocbookSection| {
+        if is_param {
+            param_heading(&s.title).0 == item.name
+        } else {
+            function_heading_name(&s.title) == Some(item.name.as_str())
+        }
+    };
+    let in_list = |s: &DocbookSection| s.in_params == Some(is_param);
+    let exact = |s: &DocbookSection| !is_param && s.title == item.detail;
+    let candidates: Vec<&DocbookSection> = sections.iter().filter(names_it).collect();
+    let first =
+        |want: &dyn Fn(&DocbookSection) -> bool| candidates.iter().copied().find(|s| want(s));
+    first(&|s| exact(s) && in_list(s))
+        .or_else(|| first(&exact))
+        .or_else(|| first(&in_list))
+        .or_else(|| first(&|s| heading_is_item(&s.title)))
+        .map(|s| s.id.clone())
+        .unwrap_or_default()
+}
+
+/// Give each of a module's README items the id of its docbook section.
+fn attach_docbook_anchors(doc: &mut ModuleDoc, module_dir: &Path) {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(module_dir.join("doc"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "xml"))
+        .collect();
+    files.sort();
+    let sections: Vec<DocbookSection> = files
+        .iter()
+        .filter_map(|p| read_lossy(p))
+        .flat_map(|xml| docbook_sections(&xml))
+        .collect();
+    for p in &mut doc.params {
+        p.anchor = docbook_anchor(&sections, p, true);
+    }
+    for f in &mut doc.functions {
+        f.anchor = docbook_anchor(&sections, f, false);
+    }
+}
+
+/// The text of an ATX heading line (`### name`), as the renderer
+/// reads it: up to six `#`, the closing `#` run dropped. Like
+/// Python-Markdown, no space is required after the opening run.
+fn atx_heading_text(line: &str) -> Option<&str> {
+    static ATX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let atx = ATX.get_or_init(|| {
+        regex::Regex::new(r"^#{1,6}(.*?)#*\s*$").expect("a regex literal compiles")
+    });
+    atx.captures(line)
+        .map(|c| c.get(1).map_or("", |m| m.as_str()).trim())
+}
+
+/// The id the published cookbook gives a heading: Python-Markdown's
+/// `toc` slug — link targets and backslash escapes go, every character
+/// that is not an ASCII word character, whitespace or `-` goes, the
+/// rest is lower-cased and each run of `-` and whitespace becomes one
+/// `-`. Measured against kamailio.org's 6.1.x pages: all 359 heading
+/// ids of `core` and all 394 of `pseudovariables` match.
+fn heading_slug(text: &str) -> String {
+    static LINK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let link = LINK.get_or_init(|| {
+        regex::Regex::new(r"\[([^\]]*)\]\([^)]*\)").expect("a regex literal compiles")
+    });
+    let text = link.replace_all(text, "$1");
+    let mut kept = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        // an escape keeps the character it escapes
+        let c = if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        };
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c.is_ascii_whitespace() {
+            kept.push(c.to_ascii_lowercase());
+        }
+    }
+    let mut slug = String::with_capacity(kept.len());
+    let mut sep = false;
+    for c in kept.trim().chars() {
+        if c == '-' || c.is_ascii_whitespace() {
+            sep = true;
+        } else {
+            if sep {
+                slug.push('-');
+                sep = false;
+            }
+            slug.push(c);
+        }
+    }
+    // a leading or trailing `-` survives the trim, as it does upstream
+    if sep {
+        slug.push('-');
+    }
+    slug
+}
+
+/// `slug`, made unique on its page the way Python-Markdown does it: a
+/// repeat gets `_1`, and a slug already ending in `_N` counts on.
+fn unique_slug(mut slug: String, used: &mut std::collections::HashSet<String>) -> String {
+    while slug.is_empty() || used.contains(&slug) {
+        slug = match slug.rsplit_once('_') {
+            Some((stem, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                let next = n.parse::<u64>().map_or(1, |v| v + 1);
+                format!("{stem}_{next}")
+            }
+            _ => format!("{slug}_1"),
+        };
+    }
+    used.insert(slug.clone());
+    slug
+}
+
+/// One section `md_walk` yields: its `##` heading, its `###` heading
+/// (empty for an `##` that is itself an item), its first paragraph
+/// and example, and its heading's id on the published page.
+type MdSection = (String, String, String, String);
+
 /// Shared heading-walker for the wiki cookbook markdown: yields
-/// `(h2-section, h3-heading, first-paragraph)` triples, skipping
-/// fenced code blocks. `h2`-level items are yielded with an empty
-/// heading before their `###` children.
-fn md_walk(md: &str) -> Result<Vec<(String, String, String)>, String> {
+/// `(h2-section, h3-heading, first-paragraph, anchor)` entries,
+/// skipping fenced code blocks. `h2`-level items are yielded with an
+/// empty heading before their `###` children.
+fn md_walk(md: &str) -> Result<Vec<MdSection>, String> {
     if md.contains('\0') {
         return Err("input contains NUL bytes".into());
     }
     if md.trim().is_empty() {
         return Err("empty input".into());
     }
-    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut out: Vec<MdSection> = Vec::new();
     let mut h2 = String::new();
     let mut cur: Option<(String, Vec<String>, bool)> = None;
+    // every heading on the page takes an id, so every one counts
+    // towards the numbering of a repeated slug
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cur_anchor = String::new();
     // the first fenced block of the current section. The cookbook
     // documents 285 of its 330 sections with one, and it is where the
     // FORM is: a description of what a setting means does not say
@@ -960,8 +1294,7 @@ fn md_walk(md: &str) -> Result<Vec<(String, String, String)>, String> {
     // body arrives afterwards and is written back by index
     let mut h2_body: Option<(usize, Vec<String>, bool)> = None;
     let mut in_fence = false;
-    let finish_h2 = |h2_body: &mut Option<(usize, Vec<String>, bool)>,
-                     out: &mut Vec<(String, String, String)>| {
+    let finish_h2 = |h2_body: &mut Option<(usize, Vec<String>, bool)>, out: &mut Vec<MdSection>| {
         if let Some((idx, lines, _)) = h2_body.take() {
             out[idx].2 = sanitize_doc(
                 &lines
@@ -976,9 +1309,10 @@ fn md_walk(md: &str) -> Result<Vec<(String, String, String)>, String> {
     fn close(
         h2: &str,
         cur: &mut Option<(String, Vec<String>, bool)>,
+        anchor: &str,
         example: &mut Vec<String>,
         example_done: &mut bool,
-        out: &mut Vec<(String, String, String)>,
+        out: &mut Vec<MdSection>,
     ) {
         let taken = cur.take();
         let ex: Vec<String> = std::mem::take(example);
@@ -1001,7 +1335,7 @@ fn md_walk(md: &str) -> Result<Vec<(String, String, String)>, String> {
             }
             doc.push_str(&format!("``` c\n{}\n```", body.trim_end()));
         }
-        out.push((h2.to_string(), name, doc));
+        out.push((h2.to_string(), name, doc, anchor.to_string()));
     }
 
     for line in md.lines() {
@@ -1018,24 +1352,57 @@ fn md_walk(md: &str) -> Result<Vec<(String, String, String)>, String> {
             }
             continue;
         }
+        // the id this line takes on the page, when it is a heading
+        let anchor = if line.starts_with('#') {
+            atx_heading_text(line).map(|t| unique_slug(heading_slug(t), &mut used))
+        } else {
+            None
+        };
         if let Some(h) = line.strip_prefix("## ") {
-            close(&h2, &mut cur, &mut example, &mut example_done, &mut out);
+            close(
+                &h2,
+                &mut cur,
+                &cur_anchor,
+                &mut example,
+                &mut example_done,
+                &mut out,
+            );
             finish_h2(&mut h2_body, &mut out);
             h2 = h.trim().to_string();
             // an H2 that is itself an item (pseudovariables.md mixes
             // levels): surface it with an empty h3 marker
-            out.push((h2.clone(), String::new(), String::new()));
+            out.push((
+                h2.clone(),
+                String::new(),
+                String::new(),
+                anchor.unwrap_or_default(),
+            ));
             h2_body = Some((out.len() - 1, Vec::new(), false));
             continue;
         }
         if let Some(h) = line.strip_prefix("### ") {
-            close(&h2, &mut cur, &mut example, &mut example_done, &mut out);
+            close(
+                &h2,
+                &mut cur,
+                &cur_anchor,
+                &mut example,
+                &mut example_done,
+                &mut out,
+            );
             finish_h2(&mut h2_body, &mut out);
             cur = Some((h.trim().to_string(), Vec::new(), false));
+            cur_anchor = anchor.unwrap_or_default();
             continue;
         }
         if line.starts_with('#') {
-            close(&h2, &mut cur, &mut example, &mut example_done, &mut out);
+            close(
+                &h2,
+                &mut cur,
+                &cur_anchor,
+                &mut example,
+                &mut example_done,
+                &mut out,
+            );
             finish_h2(&mut h2_body, &mut out);
             continue;
         }
@@ -1057,7 +1424,14 @@ fn md_walk(md: &str) -> Result<Vec<(String, String, String)>, String> {
             }
         }
     }
-    close(&h2, &mut cur, &mut example, &mut example_done, &mut out);
+    close(
+        &h2,
+        &mut cur,
+        &cur_anchor,
+        &mut example,
+        &mut example_done,
+        &mut out,
+    );
     finish_h2(&mut h2_body, &mut out);
     Ok(out)
 }
@@ -1081,7 +1455,7 @@ pub fn parse_core_cookbook_md(md: &str) -> Result<(Vec<Item>, Vec<Item>), String
     ];
     let mut params = Vec::new();
     let mut functions = Vec::new();
-    for (h2, h3, doc) in md_walk(md)? {
+    for (h2, h3, doc, anchor) in md_walk(md)? {
         if h3.is_empty() {
             continue;
         }
@@ -1101,6 +1475,8 @@ pub fn parse_core_cookbook_md(md: &str) -> Result<(Vec<Item>, Vec<Item>), String
                     name,
                     detail: h2.clone(),
                     doc: doc.clone(),
+                    anchor: anchor.clone(),
+                    source: Source::Documented,
                 });
             }
         } else if section == "core functions" {
@@ -1112,6 +1488,8 @@ pub fn parse_core_cookbook_md(md: &str) -> Result<(Vec<Item>, Vec<Item>), String
                 name,
                 detail: h3.clone(),
                 doc,
+                anchor,
+                source: Source::Documented,
             });
         }
     }
@@ -1138,7 +1516,7 @@ pub fn parse_core_blocks_md(md: &str) -> Result<(Vec<Item>, Vec<Item>), String> 
 
     let mut routes = Vec::new();
     let mut statements = Vec::new();
-    for (h2, h3, doc) in md_walk(md)? {
+    for (h2, h3, doc, anchor) in md_walk(md)? {
         if h3.is_empty() || doc.trim().is_empty() {
             continue;
         }
@@ -1163,17 +1541,21 @@ pub fn parse_core_blocks_md(md: &str) -> Result<(Vec<Item>, Vec<Item>), String> 
                 format!("{detail} — `{h3}`")
             },
             doc,
+            anchor,
+            source: Source::Documented,
         });
     }
     for (alias, parent) in EXPLAINED_UNDER {
         let Some(owner) = statements.iter().find(|s| &s.name == parent) else {
             continue;
         };
-        let doc = owner.doc.clone();
+        let (doc, anchor) = (owner.doc.clone(), owner.anchor.clone());
         statements.push(Item {
             name: (*alias).to_string(),
             detail: format!("control statement — documented under `{parent}`"),
             doc,
+            anchor,
+            source: Source::Documented,
         });
     }
     Ok((routes, statements))
@@ -1365,7 +1747,7 @@ fn reconcile_core_with_grammar(core: &mut CoreDocs, cfg_y: &str, cfg_lex: &str) 
         };
         match documented {
             Some((d, is_function)) => {
-                let (doc, from) = (d.doc.clone(), d.name.clone());
+                let (doc, anchor, from) = (d.doc.clone(), d.anchor.clone(), d.name.clone());
                 for w in spellings.iter().filter(|w| **w != from) {
                     if known(core, w)
                         || add_params.iter().any(|p| &p.name == w)
@@ -1382,6 +1764,8 @@ fn reconcile_core_with_grammar(core: &mut CoreDocs, cfg_y: &str, cfg_lex: &str) 
                         name: w.clone(),
                         detail: format!("{kind} — the cookbook spells it `{from}`"),
                         doc: doc.clone(),
+                        anchor: anchor.clone(),
+                        source: Source::Documented,
                     };
                     if is_function {
                         add_functions.push(item);
@@ -1394,20 +1778,22 @@ fn reconcile_core_with_grammar(core: &mut CoreDocs, cfg_y: &str, cfg_lex: &str) 
                 let Some(name) = spellings.first().cloned() else {
                     continue;
                 };
-                let note =
-                    format!("The grammar accepts `{name}`. The cookbook does not describe it.");
+                let mut item = Item {
+                    detail: if is_called {
+                        format!("core function — `{name}(...)`")
+                    } else {
+                        "core parameter".into()
+                    },
+                    name,
+                    doc: String::new(),
+                    anchor: String::new(),
+                    source: Source::Grammar,
+                };
+                item.doc = source_note(&item, "").unwrap_or_default();
                 if is_called {
-                    add_functions.push(Item {
-                        name: name.clone(),
-                        detail: format!("core function — `{name}(...)`"),
-                        doc: note,
-                    });
+                    add_functions.push(item);
                 } else {
-                    add_params.push(Item {
-                        name,
-                        detail: "core parameter".into(),
-                        doc: note,
-                    });
+                    add_params.push(item);
                 }
             }
         }
@@ -1509,6 +1895,12 @@ pub fn parse_listen_modifiers_c(cfg_y: &str, cfg_lex: &str) -> Vec<String> {
 pub fn parse_socket_attrs_md(md: &str) -> Vec<Item> {
     let mut out = Vec::new();
     let mut in_socket = false;
+    // every attribute is described in the one `socket` section
+    let anchor = md_walk(md)
+        .ok()
+        .and_then(|s| s.into_iter().find(|(_, h3, _, _)| h3 == "socket"))
+        .map(|(_, _, _, anchor)| anchor)
+        .unwrap_or_default();
     for line in md.lines() {
         if let Some(h) = line.strip_prefix("### ") {
             in_socket = h.trim() == "socket";
@@ -1536,6 +1928,8 @@ pub fn parse_socket_attrs_md(md: &str) -> Vec<Item> {
             name: name.to_string(),
             detail: "socket attribute".into(),
             doc: sanitize_doc(desc),
+            anchor: anchor.clone(),
+            source: Source::Documented,
         });
     }
     out
@@ -1555,15 +1949,20 @@ fn describe(accepted: Vec<String>, documented: &[Item], detail: &str) -> Vec<Ite
                 name,
                 detail: detail.to_string(),
                 doc: d.doc.clone(),
+                anchor: d.anchor.clone(),
+                source: Source::Documented,
             },
-            None => Item {
-                doc: format!(
-                    "The grammar accepts `{name}` here. The cookbook does not \
-                     describe it."
-                ),
-                name,
-                detail: detail.to_string(),
-            },
+            None => {
+                let mut item = Item {
+                    name,
+                    detail: detail.to_string(),
+                    doc: String::new(),
+                    anchor: String::new(),
+                    source: Source::Grammar,
+                };
+                item.doc = source_note(&item, "").unwrap_or_default();
+                item
+            }
         })
         .collect()
 }
@@ -1652,7 +2051,7 @@ pub fn harvest_log_levels(src_root: &Path) -> Vec<String> {
 /// Parse the wiki pseudo-variables cookbook (`pseudovariables.md`):
 /// every `##`/`###` heading naming a `$var` becomes an item. Names
 /// are stored as `$` plus the leading word characters (`$avp`, not
-/// `$avp(id)`); the full heading form survives in the detail.
+/// `$avp(id)`); the heading's form (`$avp(id)`) is the detail.
 pub fn parse_pvars_md(md: &str) -> Result<Vec<Item>, String> {
     static NAME: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let name_re = NAME.get_or_init(|| {
@@ -1669,13 +2068,24 @@ pub fn parse_pvars_md(md: &str) -> Result<Vec<Item>, String> {
         if out.iter().any(|i| i.name == name) {
             return; // the list section and per-var sections overlap
         }
+        // the form the heading writes (`$branch(name)`), not the
+        // label after ` - `, which is the page's description
         let detail = match unescaped.split_once(" - ") {
-            Some((_, desc)) => desc.trim().to_string(),
+            Some((form, _)) => form.trim().to_string(),
             None => unescaped.trim().to_string(),
         };
-        out.push(Item { name, detail, doc });
+        out.push(Item {
+            name,
+            detail,
+            doc,
+            // the page's id for this heading is a slug of the label,
+            // so the vendored catalogue would carry the label in it;
+            // the entry links the page instead
+            anchor: String::new(),
+            source: Source::Documented,
+        });
     };
-    for (h2, h3, doc) in md_walk(md)? {
+    for (h2, h3, doc, _) in md_walk(md)? {
         if h3.is_empty() {
             // an H2 that is itself a pvar section: `$avp`, `$var` and
             // the other containers are documented this way, and the
@@ -1769,6 +2179,21 @@ pub struct BuiltinCore {
     pub core: CoreDocs,
 }
 
+impl CoreDocs {
+    /// Every item list, with the cookbook page it is documented on.
+    fn lists_mut(&mut self) -> [(CorePage, &mut Vec<Item>); 7] {
+        [
+            (CorePage::Core, &mut self.functions),
+            (CorePage::Core, &mut self.params),
+            (CorePage::Pseudovariables, &mut self.pvars),
+            (CorePage::Core, &mut self.routes),
+            (CorePage::Core, &mut self.statements),
+            (CorePage::Core, &mut self.socket_attrs),
+            (CorePage::Core, &mut self.listen_modifiers),
+        ]
+    }
+}
+
 /// The built-in core catalogue, used when no wiki checkout is
 /// configured.
 ///
@@ -1777,11 +2202,20 @@ pub struct BuiltinCore {
 /// completes makes the extension useless out of the box.  A wiki checkout the
 /// user configures still wins, because only that is exact for their
 /// build — so every built-in entry says which version it came from.
+///
+/// The vendored file carries no description text; each entry's text
+/// is a link to its section of the published cookbook.
 pub fn builtin_core() -> &'static BuiltinCore {
     static B: std::sync::OnceLock<BuiltinCore> = std::sync::OnceLock::new();
     B.get_or_init(|| {
-        let b: BuiltinCore = serde_json::from_str(include_str!("core_builtin.json"))
+        let mut b: BuiltinCore = serde_json::from_str(include_str!("core_builtin.json"))
             .expect("the vendored core catalogue must parse");
+        let version = b.version.clone();
+        for (page, items) in b.core.lists_mut() {
+            for it in items.iter_mut() {
+                it.doc = linked_doc(it, "", &core_doc_url(&version, page, &it.anchor));
+            }
+        }
         b
     })
 }
@@ -2067,12 +2501,183 @@ pub fn builtin_versioned() -> &'static VersionedModules {
 /// Reconstructing costs applying the deltas, so callers that need it
 /// repeatedly should hold on to the result rather than ask again.
 pub fn builtin_modules_at(version: &str) -> Option<BuiltinModules> {
-    let modules = builtin_versioned().at(version)?;
-    let out = BuiltinModules {
+    let mut modules = builtin_versioned().at(version)?;
+    // the vendored file carries no description text; each entry's text
+    // is a link to its section of the module's page at this release
+    for m in &mut modules {
+        for it in m.params.iter_mut().chain(m.functions.iter_mut()) {
+            it.doc = linked_doc(it, &m.name, &module_doc_url(version, &m.name, &it.anchor));
+        }
+    }
+    Some(BuiltinModules {
         version: version.to_string(),
         modules,
+    })
+}
+
+/// Where kamailio.org publishes the module documentation, one
+/// directory per release series (`6.1.x`), one page per module.
+const MODULE_DOCS: &str = "https://www.kamailio.org/docs/modules";
+
+/// Where kamailio.org publishes the kamailio-wiki cookbooks, one
+/// directory per release series, one directory per page.
+const COOKBOOK_DOCS: &str = "https://www.kamailio.org/wikidocs/cookbooks";
+
+/// The release series a release belongs to: `6.1.x` for `6.1.5`, the
+/// form both documentation sites name their directories in. A series
+/// is returned as it is.
+fn release_series(version: &str) -> String {
+    let mut parts = version.split('.');
+    match (parts.next(), parts.next()) {
+        (Some(major), Some(minor)) => format!("{major}.{minor}.x"),
+        _ => version.to_string(),
+    }
+}
+
+/// `url` with `#anchor` appended, when there is an anchor. Upstream
+/// ids are not all URL-safe (`siputils.f.has_totag()`), and a raw `)`
+/// would end the Markdown link the URL is put in, so every byte
+/// outside the unreserved set and `:` is percent-encoded; a browser
+/// decodes it again when it looks the id up.
+fn with_fragment(url: String, anchor: &str) -> String {
+    if anchor.is_empty() {
+        return url;
+    }
+    use std::fmt::Write as _;
+    let mut out = url;
+    out.push('#');
+    for b in anchor.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':') {
+            out.push(char::from(b));
+        } else {
+            write!(out, "%{b:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    out
+}
+
+/// The upstream page of one module at one release, with the item's
+/// section when it has an anchor.
+pub fn module_doc_url(version: &str, module: &str, anchor: &str) -> String {
+    let page = format!(
+        "{MODULE_DOCS}/{}/modules/{module}.html",
+        release_series(version)
+    );
+    with_fragment(page, anchor)
+}
+
+/// The two cookbook pages the core catalogue comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorePage {
+    /// `core.md`: parameters, functions, routing blocks, statements,
+    /// and the socket syntax.
+    Core,
+    /// `pseudovariables.md`.
+    Pseudovariables,
+}
+
+impl CorePage {
+    /// The page's file in a cookbook directory.
+    fn file(self) -> &'static str {
+        match self {
+            Self::Core => CORE_PAGE,
+            Self::Pseudovariables => PVARS_PAGE,
+        }
+    }
+}
+
+/// The published cookbook page for `series` (`6.1.x`), with the
+/// item's section when it has an anchor.
+pub fn core_doc_url(series: &str, page: CorePage, anchor: &str) -> String {
+    let name = page.file().trim_end_matches(".md");
+    let url = format!("{COOKBOOK_DOCS}/{}/{name}/", release_series(series));
+    with_fragment(url, anchor)
+}
+
+/// The link a built-in entry shows in place of a description.
+pub fn doc_link(url: &str) -> String {
+    format!("[documentation]({url})")
+}
+
+/// A built-in entry's text: where it comes from when no documentation
+/// describes it ([`source_note`]), then the link to its upstream page.
+fn linked_doc(item: &Item, module: &str, url: &str) -> String {
+    match source_note(item, module) {
+        Some(note) => format!("{note}\n\n{}", doc_link(url)),
+        None => doc_link(url),
+    }
+}
+
+/// The vendored module catalogue for releases given oldest first as
+/// `(version, tree)`: the first in full, each later one as a delta
+/// against the one before. `examples/gen_versioned_catalog.rs` prints
+/// this, and the drift gate holds `src/modules_builtin.json` to it.
+///
+/// It carries each item's name, type or signature and the anchor of
+/// its docbook section, and no description text: the harvested text
+/// is cleared before anything is diffed or written.
+pub fn vendor_versioned(trees: &[(String, PathBuf)]) -> Result<VersionedModules, String> {
+    let mut harvests: Vec<(String, Vec<ModuleDoc>)> = Vec::new();
+    for (version, tree) in trees {
+        let mut modules = harvest_modules(tree, true);
+        if modules.is_empty() {
+            return Err(format!(
+                "'{}' yields no module documentation",
+                tree.display()
+            ));
+        }
+        for m in &mut modules {
+            for it in m.params.iter_mut().chain(m.functions.iter_mut()) {
+                it.doc.clear();
+            }
+        }
+        // the delta is only meaningful over a canonical order
+        canonicalize(&mut modules);
+        harvests.push((version.clone(), modules));
+    }
+    let Some((base_version, base)) = harvests.first() else {
+        return Err("no release given".into());
     };
-    Some(out)
+    let deltas = harvests
+        .windows(2)
+        .map(|pair| diff_catalogues(&pair[0].1, &pair[1].1, &pair[1].0))
+        .collect();
+    Ok(VersionedModules {
+        base: BuiltinModules {
+            version: base_version.clone(),
+            modules: base.clone(),
+        },
+        deltas,
+    })
+}
+
+/// The vendored core catalogue: the cookbook of `wiki_root`, recorded
+/// as `version`, reconciled with the grammar and the log levels of
+/// `src_root` when one is given. `examples/gen_core_catalog.rs` prints
+/// this, and the drift gate holds `src/core_builtin.json` to it.
+///
+/// Like [`vendor_versioned`], it keeps names, details and anchors and
+/// clears the harvested text.
+pub fn vendor_core(wiki_root: &Path, version: &str, src_root: Option<&Path>) -> BuiltinCore {
+    let mut core = harvest_core(wiki_root);
+    // the levels are a switch in the xlog module's source, which is a
+    // different checkout from the wiki the rest of core comes from
+    if let Some(src) = src_root {
+        core.log_levels = harvest_log_levels(src);
+        let (attrs, mods) = harvest_socket_syntax(src, wiki_root);
+        core.socket_attrs = attrs;
+        core.listen_modifiers = mods;
+        reconcile_with_tree(&mut core, src);
+    }
+    for (_, items) in core.lists_mut() {
+        for it in items.iter_mut() {
+            it.doc.clear();
+        }
+    }
+    BuiltinCore {
+        version: version.to_string(),
+        core,
+    }
 }
 
 /// The provenance note for built-in documentation, when the user asks
