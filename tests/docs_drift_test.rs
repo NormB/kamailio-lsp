@@ -644,3 +644,63 @@ fn the_built_in_core_catalogue_is_documented_where_a_new_user_reads() {
          documented without configuring anything: {missing:?}"
     );
 }
+
+/// The text of the `### Caching` section of docs/ADMIN.md, up to the
+/// next heading.
+fn caching_section() -> String {
+    let admin = read("docs/ADMIN.md");
+    let section: Vec<&str> = admin
+        .lines()
+        .skip_while(|l| *l != "### Caching")
+        .skip(1)
+        .take_while(|l| !l.starts_with('#'))
+        .collect();
+    assert!(
+        !section.is_empty(),
+        "docs/ADMIN.md has no `### Caching` section"
+    );
+    section.join("\n")
+}
+
+/// Every input of the harvest cache's fingerprint, as docs/ADMIN.md
+/// names it: each built from the constants `tree_fingerprint` reads,
+/// so a file the fingerprint starts to stat is a file the page has to
+/// name.
+fn fingerprint_inputs() -> Vec<String> {
+    use kamailio_lsp::catalog::{
+        C_HEADER_EXT, C_SOURCE_EXT, COOKBOOKS_DIR, LIB_DIRS, MODULE_README, MODULES_DIRS,
+        TREE_FILES, WIKI_PAGES,
+    };
+    let mut inputs: Vec<String> = MODULES_DIRS
+        .iter()
+        .map(|d| format!("`{d}/*/{MODULE_README}`"))
+        .collect();
+    inputs.push(format!("`*.{C_SOURCE_EXT}`"));
+    inputs.push(format!("`*.{C_HEADER_EXT}`"));
+    inputs.extend(LIB_DIRS.iter().map(|d| format!("`{d}/`")));
+    inputs.extend(TREE_FILES.iter().map(|f| format!("`{f}`")));
+    // the page names the versioned directory below it, `<N.N.x>/`
+    inputs.push(format!("`{COOKBOOKS_DIR}/"));
+    inputs.extend(WIKI_PAGES.iter().map(|p| format!("`{p}`")));
+    inputs
+}
+
+/// The Caching section says which edits invalidate a cached harvest.
+/// From 0.22.6 the fingerprint stats the grammar, the lexer, `xlog.c`
+/// and the C sources too, while the section still named the module
+/// READMEs and the cookbook pages only: a reader who edited `cfg.y` had
+/// no way to learn that the cache would notice.
+#[test]
+fn the_caching_section_names_every_fingerprint_input() {
+    let section = caching_section();
+    let missing: Vec<String> = fingerprint_inputs()
+        .into_iter()
+        .filter(|input| !section.contains(input.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the harvest cache's fingerprint stats these, but the Caching section of \
+         docs/ADMIN.md does not name them:\n  {}",
+        missing.join("\n  ")
+    );
+}
