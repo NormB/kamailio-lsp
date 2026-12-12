@@ -2,6 +2,22 @@
 
 All notable changes to the Kamailio Routing Script extension.
 
+## [0.22.8] — 2026-12-12
+
+### Fixed
+
+- **Formatting keeps the whitespace after a directive's trailing backslash.**
+  - Was: a `#!` directive after code on a line lost the tab after its
+    `\`, which joined the next line to the directive.
+  - Effect: formatting such a line leaves its trailing whitespace as is.
+  - Docs: [Formatting](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#formatting).
+
+### Security
+
+- **The server uses serde_json 1.0.157, which fixes three advisories.**
+  - Effect: RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 no
+    longer apply to the server.
+
 ## [0.22.7] — 2026-12-05
 
 ### Changed
