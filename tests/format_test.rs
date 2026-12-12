@@ -512,3 +512,13 @@ fn formatting_a_formatted_document_changes_nothing() {
         }
     }
 }
+
+#[test]
+fn keeps_the_trailing_whitespace_of_a_directive_after_code() {
+    // `\` then a tab ends the directive; stripping the tab would make
+    // it continue onto the `}` and change what the next line is.
+    let src = "route {\nx #!ifdef A \\\t\n}\n;\n";
+    let once = format(src, &tabs());
+    assert_eq!(once, "route {\n\tx #!ifdef A \\\t\n}\n;\n");
+    assert_eq!(format(&once, &tabs()), once);
+}
