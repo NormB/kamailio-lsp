@@ -220,6 +220,19 @@ fn formatted_lines(text: &str, opts: &Options) -> Vec<String> {
             out.push(line.text.to_string());
             continue;
         }
+        // A directive can also start after code on the line, and it
+        // runs to the end of it: there, as on a directive line, the
+        // trailing whitespace is the directive's (`\` then a tab is no
+        // continuation; `\` alone is), so the line keeps it.
+        let ends_in_directive = body
+            .len()
+            .checked_sub(1)
+            .is_some_and(|last| class.get(line.start + last) == Some(&Class::Preproc));
+        let content = if ends_in_directive {
+            &body[leading_ws..]
+        } else {
+            trimmed
+        };
         let label = code_at(leading_ws) && is_label(trimmed);
         let indent = if !prev_ended {
             // not ours to move: the preprocessor reads these line-wise
@@ -230,7 +243,7 @@ fn formatted_lines(text: &str, opts: &Options) -> Vec<String> {
                 label,
             ))
         };
-        out.push(format!("{indent}{trimmed}{cr}"));
+        out.push(format!("{indent}{content}{cr}"));
         if label {
             // a label ends where its `:` is, and what follows it is
             // the body it guards
