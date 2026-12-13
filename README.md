@@ -94,7 +94,13 @@ arm64) and the VS Code `.vsix` ship with every
 [GitHub release](https://github.com/NormB/kamailio-lsp/releases).
 Each release also carries `SHA256SUMS.txt`, a Sigstore signature over it
 and a build provenance file; [SECURITY.md](SECURITY.md#verifying-a-release)
-has the commands that check them:
+has the commands that check them. The Linux binaries, in the archives
+and in the Linux `.vsix` packages, need glibc 2.39 or newer: Ubuntu
+24.04, Debian 13 or later. On an older system they stop with
+``version `GLIBC_2.39' not found``; build the server from source there
+(see [Build & test](#build--test)).
+
+To install an archive by hand:
 
 ```sh
 tar xzf kamailio-lsp-<version>-x86_64-linux-gnu.tar.gz

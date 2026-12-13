@@ -8,7 +8,10 @@ a `kamailio.cfg` file you want to edit.
 Works the same on **Linux, macOS, and Windows** — every release ships
 native builds for all three (x86_64 and arm64), and the platform
 extension packages bundle the server, so your editor picks the right
-one automatically.
+one automatically. On Linux the server needs glibc 2.39 or newer
+(Ubuntu 24.04, Debian 13 or later); on an older system it stops with
+``version `GLIBC_2.39' not found``, and the server has to be built from
+source (see the README's *Build & test*).
 
 ### Option A — from your editor's marketplace
 
