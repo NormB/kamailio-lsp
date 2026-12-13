@@ -537,7 +537,10 @@ Four things it will not touch:
   their leading whitespace is content, not layout.
 - **`#!` and `!!` preprocessor directives** — Kamailio's preprocessor
   reads these line-wise ahead of the parser, so their column is not
-  the formatter's to move.
+  the formatter's to move. A line that ends in one, including one after
+  code, also keeps its trailing whitespace: `\` then a space or tab
+  ends a define where `\` alone continues it, and `#!define` followed
+  by whitespace is a directive where `#!define` alone is a comment.
 - **Backslash-continued directives** — a `#!define NAME value \`
   spanning lines carries its own layout with it.
 - **Lines that continue the previous statement.** Brace depth is not

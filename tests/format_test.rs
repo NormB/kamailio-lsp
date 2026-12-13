@@ -522,3 +522,33 @@ fn keeps_the_trailing_whitespace_of_a_directive_after_code() {
     assert_eq!(once, "route {\n\tx #!ifdef A \\\t\n}\n;\n");
     assert_eq!(format(&once, &tabs()), once);
 }
+
+/// A directive after code also keeps trailing whitespace that is not
+/// after a tab, and that is not after a `\`. A define continues only
+/// on `\` and then the newline (cfg.lex:1431, `<DEFINE_DATA>\\{CR}`),
+/// and `#!define` is a directive only when whitespace follows it
+/// (cfg.lex:1390, `{PREP_START}{DEFINE}{EAT_ABLE}+`); without it, the
+/// `#` starts a comment. Kamailio 6.1.5 `-c`, 2026-12-13, with each
+/// line inside `request_route`: `x; #!define FOO 1 \` then a space is
+/// accepted and a parse error once the space is removed; `x;
+/// #!define` then a tab is a parse error and accepted once the tab is
+/// removed.
+#[test]
+fn keeps_whitespace_the_preprocessor_reads_after_code() {
+    for line in [
+        "x; #!define FOO 1 \\ ",
+        "x; #!define FOO 1 \\ \t ",
+        "x; #!define\t",
+        "x; #!trydef ",
+    ] {
+        for eol in ["\n", "\r\n"] {
+            let src = format!("route {{{eol}{line}{eol}}}{eol}");
+            for opts in [tabs(), spaces(2)] {
+                let once = format(&src, &opts);
+                let kept = once.split(eol).nth(1).unwrap_or_default();
+                assert!(kept.ends_with(line), "{src:?} -> {once:?}");
+                assert_eq!(format(&once, &opts), once, "{src:?} is not stable");
+            }
+        }
+    }
+}
