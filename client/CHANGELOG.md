@@ -2,6 +2,17 @@
 
 All notable changes to the Kamailio Routing Script extension.
 
+## [0.22.9] — 2026-12-17
+
+### Security
+
+- **The extension ships semver 7.8.6, which GHSA-rfgr-cjwv-66j6 does not
+  cover.**
+  - Was: semver 7.8.5, which takes quadratic time to parse a crafted
+    version range.
+  - Effect: the extension's language client compares versions with the
+    patched semver.
+
 ## [0.22.8] — 2026-12-12
 
 ### Fixed
