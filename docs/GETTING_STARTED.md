@@ -52,7 +52,9 @@ curl -fsSL https://raw.githubusercontent.com/NormB/kamailio-lsp/main/install.sh 
 That's it. The script downloads the right build for your machine,
 installs the server to `~/.local/bin`, and adds the extension to VS
 Code. It prints what it did; if something is missing (for example the
-`code` command), it prints exactly what to do instead.
+`code` command), it prints exactly what to do instead. Set
+`KAMAILIO_LSP_RELEASE` to a release tag to install that one instead of
+the newest.
 
 ### Option C — by hand, step by step
 
@@ -60,7 +62,9 @@ Code. It prints what it did; if something is missing (for example the
    browser.
 2. Download two files from the **Assets** list:
    - `kamailio-lsp-…-x86_64-linux-gnu.tar.gz` (or `aarch64` on ARM)
-   - `kamailio-lsp-ext-….vsix`
+   - `kamailio-lsp-ext-…-linux-x64.vsix`, or the one that names your
+     platform (`linux-arm64`, `darwin-x64`, `darwin-arm64`, `win32-x64`,
+     `win32-arm64`): it carries its own copy of the server
 3. Install the server — Linux/macOS in a terminal (Windows: just
    unzip `kamailio-lsp-…-windows.zip` anywhere, e.g.
    `%LOCALAPPDATA%\kamailio-lsp`):

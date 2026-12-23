@@ -235,7 +235,7 @@ fn hovering_a_routing_block_answers_with_its_documentation() {
         "failure_route",
     ] {
         let body = format!("{kind} {{\n    xlog(\"x\");\n}}\n");
-        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, &body, kind, 0, 0)
+        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, &[], &body, kind, 0, 0)
             .unwrap_or_else(|| panic!("{kind} must hover"));
         assert!(got.contains(kind), "must name it: {got:?}");
         assert!(
@@ -250,7 +250,7 @@ fn hovering_a_control_statement_answers_with_its_documentation() {
     let core = &kamailio_lsp::catalog::builtin_core().core;
     let body = "request_route {\n    if (is_method(\"INVITE\")) { exit; }\n}\n";
     for kw in ["if", "while"] {
-        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, body, kw, 1, 4)
+        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, &[], body, kw, 1, 4)
             .unwrap_or_else(|| panic!("{kw} must hover"));
         assert!(
             got.len() > kw.len() + 20,

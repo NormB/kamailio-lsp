@@ -13,10 +13,10 @@
 //! that is provably safe to normalise, and it is also the part that
 //! actually rots in a config edited by many hands.
 //!
-//! Four things are deliberately left alone:
+//! Three things are deliberately left alone:
 //!
-//! * **Continuation lines of a multi-line string or block comment.**
-//!   Their leading whitespace is content, not layout.
+//! * **The inside of a multi-line string or block comment.**  Its
+//!   whitespace is content, not layout, at both ends of a line.
 //! * **`#!` and `!!` preprocessor directives.** Kamailio's
 //!   preprocessor reads these line-wise ahead of the parser, and a
 //!   backslash-continued directive carries its own layout across
@@ -31,7 +31,7 @@
 //!   though it runs unconditionally.  So a line is only re-indented
 //!   when the previous code line actually ENDED a statement.
 
-use crate::analyze::{Class, classify};
+use crate::analyze::{BranchStack, Class, classify, conditionals};
 
 /// What cfg.lex skips between tokens on a line: `EAT_ABLE`,
 /// `[\ \t\b\r]`.  Anything else, a form feed or a no-break space
@@ -138,20 +138,22 @@ fn is_label(trimmed: &str) -> bool {
     word("case") || word("default")
 }
 
-/// The indent level of a line given the open braces around it: one
-/// per brace, plus one per brace whose body has had a `case` or
-/// `default` label — what follows a label is one level deeper than
-/// the label, as in upstream's `etc/kamailio.cfg`.  Labels only stand
-/// directly in a switch body, so the brace they mark is that body; a
-/// label line itself is not under its own switch's earlier label.
-fn level(labelled: &[bool], label: bool) -> usize {
-    let own = labelled.len().saturating_sub(1);
-    labelled.len()
-        + labelled
-            .iter()
-            .enumerate()
-            .filter(|(i, l)| **l && !(label && *i == own))
-            .count()
+/// An open brace, as the lines after it are indented.
+struct Frame {
+    /// The indent level of the line that opened it.
+    outer: usize,
+    /// Has a `case` or `default` label stood in its body yet?
+    labelled: bool,
+}
+
+/// The indent level inside `frame`: one per open brace, plus one per
+/// brace whose body has had a `case` or `default` label — what follows
+/// a label is one level deeper than the label, as in upstream's
+/// `etc/kamailio.cfg`.  Labels only stand directly in a switch body,
+/// so the brace they mark is that body; a label line itself is not
+/// under its own switch's earlier label.
+fn level(frame: Option<&Frame>, label: bool) -> usize {
+    frame.map_or(0, |f| f.outer + 1 + usize::from(f.labelled && !label))
 }
 
 /// The rewritten text of every line, in order.  Lines the formatter
@@ -160,8 +162,10 @@ fn formatted_lines(text: &str, opts: &Options) -> Vec<String> {
     let class = classify(text);
     let lines = lines_with_offsets(text);
     let mut out = Vec::with_capacity(lines.len());
-    // one entry per open brace: has a label stood in its body yet
-    let mut frames: Vec<bool> = Vec::new();
+    // each branch of a conditional is indented from where the
+    // conditional began
+    let mut frames: BranchStack<Frame> = BranchStack::new();
+    let mut conds = conditionals(text, &class).peekable();
     // whether the last line carrying code closed its statement; blank,
     // comment-only and directive lines do not change the answer
     let mut prev_ended = true;
@@ -213,6 +217,9 @@ fn formatted_lines(text: &str, opts: &Options) -> Vec<String> {
 
         let is_directive = class.get(line.start + leading_ws) == Some(&Class::Preproc);
         if is_directive {
+            if let Some((_, _, keyword)) = conds.next_if(|c| c.1 == line.start) {
+                frames.conditional(keyword);
+            }
             // the preprocessor reads a directive line as it stands: its
             // trailing whitespace can be what makes it one (cfg.lex reads
             // `#!def` as a directive only when whitespace follows), so the
@@ -228,7 +235,11 @@ fn formatted_lines(text: &str, opts: &Options) -> Vec<String> {
             .len()
             .checked_sub(1)
             .is_some_and(|last| class.get(line.start + last) == Some(&Class::Preproc));
-        let content = if ends_in_directive {
+        // so does a line whose newline is inside a string or comment
+        let ends_in_literal = class
+            .get(line.start + line.text.len())
+            .is_some_and(|c| matches!(c, Class::Str | Class::Comment));
+        let content = if ends_in_directive || ends_in_literal {
             &body[leading_ws..]
         } else {
             trimmed
@@ -238,10 +249,7 @@ fn formatted_lines(text: &str, opts: &Options) -> Vec<String> {
             // not ours to move: the preprocessor reads these line-wise
             body[..leading_ws].to_string()
         } else {
-            opts.indent(level(
-                &frames[..frames.len().saturating_sub(closers)],
-                label,
-            ))
+            opts.indent(level(frames.peek(closers), label))
         };
         out.push(format!("{indent}{content}{cr}"));
         if label {
@@ -258,15 +266,18 @@ fn formatted_lines(text: &str, opts: &Options) -> Vec<String> {
                 continue;
             }
             match ch {
-                '{' => frames.push(false),
+                '{' => frames.push(Frame {
+                    outer: level(frames.peek(0), false),
+                    labelled: false,
+                }),
                 '}' => {
                     frames.pop();
                 }
                 _ => {}
             }
         }
-        if label && let Some(f) = frames.last_mut() {
-            *f = true;
+        if label && let Some(f) = frames.top_mut() {
+            f.labelled = true;
         }
     }
     out

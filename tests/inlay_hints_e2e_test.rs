@@ -323,3 +323,68 @@ fn the_define_value_setting_applies_at_startup_and_live() {
     assert_eq!(define_hints(&on), 1, "turned on without a restart: {on:?}");
     let _ = child.kill();
 }
+
+/// Two modules export `save` with different parameters.  The one a
+/// file of the closure loads is the one the call means.
+#[test]
+fn a_module_loaded_by_an_included_file_names_the_signature() {
+    let (base, _child, rx, mut stdin, _uri) = boot("closure", serde_json::json!({}));
+    for (module, sig) in [
+        ("aaa_other", "save(route, domain)"),
+        ("registrar", "save(domain, flags)"),
+    ] {
+        let readme = base.join(format!("tree/src/modules/{module}/README"));
+        std::fs::create_dir_all(readme.parent().expect("the path has a parent directory"))
+            .expect("the test can create its directory");
+        std::fs::write(
+            readme,
+            format!("{module} Module\n\n2. Functions\n\n2.1.  {sig}\n\n   Saves.\n"),
+        )
+        .expect("the test can write its file");
+    }
+    // the tree changed: have the server read it again
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{
+            "changes":[{"uri": format!("file://{}/tree/src/modules/registrar/README", base.display()), "type": 1}]}}),
+    );
+    std::fs::write(base.join("modules.cfg"), "loadmodule \"registrar.so\"\n")
+        .expect("the test can write its file");
+    let text =
+        "include_file \"modules.cfg\"\nrequest_route {\n    save(\"location\", \"0x04\");\n}\n";
+    let uri = format!("file://{}", base.join("root.cfg").display());
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":uri,"languageId":"kamailio-cfg","version":1,"text":text}}}),
+    );
+    // the harvest runs beside the requests: ask until it has landed
+    let mut id = 60;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let labels = loop {
+        id += 1;
+        let got: Vec<String> = hints(&mut stdin, &rx, &uri, id, 2, 3)
+            .into_iter()
+            .map(|(_, _, l)| l)
+            .collect();
+        if !got.is_empty() {
+            break got;
+        }
+        assert!(std::time::Instant::now() < deadline, "no hint appeared");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(labels, vec!["domain:", "flags:"]);
+    let mut ask = |method: &str| {
+        id += 1;
+        common::write_msg(
+            &mut stdin,
+            &serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":{
+                "textDocument":{"uri":uri},"position":{"line":2,"character":if method.ends_with("hover") { 5 } else { 9 }}}}),
+        );
+        common::wait_for(&rx, |v| v["id"] == id, method)["result"].to_string()
+    };
+    for method in ["textDocument/hover", "textDocument/signatureHelp"] {
+        let got = ask(method);
+        assert!(got.contains("save(domain, flags)"), "{method}: {got}");
+    }
+}

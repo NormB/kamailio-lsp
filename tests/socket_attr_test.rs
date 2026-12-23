@@ -277,7 +277,7 @@ fn hovering_an_attribute_inside_a_socket_block_answers() {
     let text =
         "socket = {\n    bind = udp:192.0.2.1:5060;\n    advertise = 198.51.100.1:5060;\n}\n";
     for (w, line, col) in [("bind", 1u32, 4u32), ("advertise", 2, 4)] {
-        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, text, w, line, col)
+        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, &[], text, w, line, col)
             .unwrap_or_else(|| panic!("{w} must hover inside a socket block"));
         assert!(got.contains(w), "must name it: {got:?}");
         assert!(
@@ -292,7 +292,7 @@ fn hovering_a_modifier_on_a_listen_line_answers() {
     let core = &kamailio_lsp::catalog::builtin_core().core;
     let text = "listen=udp:192.0.2.1:5060 advertise 198.51.100.1:5060 name \"s1\"\n";
     for (w, col) in [("advertise", 26u32), ("name", 54)] {
-        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, text, w, 0, col)
+        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, &[], text, w, 0, col)
             .unwrap_or_else(|| panic!("{w} must hover on a listen line"));
         assert!(got.contains(w), "{got:?}");
     }
@@ -303,7 +303,7 @@ fn hovering_a_modifier_on_a_listen_line_answers() {
 fn those_words_elsewhere_do_not_hover_as_socket_syntax() {
     let core = &kamailio_lsp::catalog::builtin_core().core;
     let text = "request_route {\n    $var(name) = 1;\n}\n";
-    let got = kamailio_lsp::logic::hover_markdown_at(&[], core, text, "name", 1, 9);
+    let got = kamailio_lsp::logic::hover_markdown_at(&[], core, &[], text, "name", 1, 9);
     assert!(
         got.as_deref()
             .is_none_or(|h| !h.to_lowercase().contains("socket attribute")),
@@ -353,14 +353,14 @@ fn an_ordinary_line_offers_neither_set() {
 fn a_socket_block_written_on_one_line_closes_on_that_line() {
     let core = &kamailio_lsp::catalog::builtin_core().core;
     let text = "socket = { bind = udp:192.0.2.1:5060; }\nrequest_route {\n    $var(name) = 1;\n}\n";
-    let got = kamailio_lsp::logic::hover_markdown_at(&[], core, text, "name", 2, 9);
+    let got = kamailio_lsp::logic::hover_markdown_at(&[], core, &[], text, "name", 2, 9);
     assert!(
         got.as_deref()
             .is_none_or(|h| !h.to_lowercase().contains("socket attribute")),
         "the block closed on line 0; `name` here is a variable: {got:?}"
     );
     // POSITIVE CONTROL: inside the one-line block it still answers
-    let inside = kamailio_lsp::logic::hover_markdown_at(&[], core, text, "bind", 0, 11);
+    let inside = kamailio_lsp::logic::hover_markdown_at(&[], core, &[], text, "bind", 0, 11);
     assert!(
         inside.is_some_and(|h| h.to_lowercase().contains("socket attribute")),
         "and an attribute ON that line must still hover"
@@ -373,7 +373,7 @@ fn a_socket_block_written_on_one_line_closes_on_that_line() {
 fn a_closed_socket_block_does_not_leak_into_what_follows() {
     let core = &kamailio_lsp::catalog::builtin_core().core;
     let text = "socket = {\n    bind = udp:192.0.2.1:5060;\n}\n\nrequest_route {\n    $var(name) = 1;\n}\n";
-    let got = kamailio_lsp::logic::hover_markdown_at(&[], core, text, "name", 5, 9);
+    let got = kamailio_lsp::logic::hover_markdown_at(&[], core, &[], text, "name", 5, 9);
     assert!(
         got.as_deref()
             .is_none_or(|h| !h.to_lowercase().contains("socket attribute")),

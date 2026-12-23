@@ -441,6 +441,150 @@ fn renaming_a_route_rewrites_the_define_that_aliases_it() {
         .map(|l| l["range"]["start"]["line"].as_u64().unwrap())
         .collect();
     lines.sort();
-    assert_eq!(lines, vec![0, 3], "the alias is a reference: {refs}");
+    assert_eq!(
+        lines,
+        vec![0, 2, 3],
+        "the alias and the call through it are references: {refs}"
+    );
     child.kill().ok();
+}
+
+#[test]
+fn a_define_name_at_a_route_call_is_not_renamed() {
+    // with `#!define R MYROUTE` the name `R` in `route(R)` is expanded
+    // before the parser reads it (cfg.lex 6.1.5:1492), so an edit of
+    // the call alone would send it to a route that does not exist
+    let text = "#!define R MYROUTE\n#!define D MYDEF\nrequest_route {\n    route(R);\n    route(\"R\");\n}\nroute[MYROUTE] { exit; }\nroute[D] { exit; }\nroute[\"R\"] { exit; }\n";
+    let (_base, _child, rx, mut stdin, uri) = boot("rename-define", serde_json::json!({}), text);
+    let mut id = 30;
+    let mut ask = |line: u32, character: u32| {
+        id += 2;
+        let at = serde_json::json!({"line":line,"character":character});
+        let prepared = request(
+            &mut stdin,
+            &rx,
+            id,
+            "textDocument/prepareRename",
+            serde_json::json!({"textDocument":{"uri":uri},"position":at}),
+        );
+        let renamed = request(
+            &mut stdin,
+            &rx,
+            id + 1,
+            "textDocument/rename",
+            serde_json::json!({"textDocument":{"uri":uri},"position":at,"newName":"NEWNAME"}),
+        );
+        (prepared, renamed)
+    };
+    for (line, col, name) in [(3, 10, "R"), (7, 6, "D")] {
+        let (prepared, renamed) = ask(line, col);
+        for v in [prepared, renamed] {
+            assert!(v["result"].is_null(), "{v}");
+            let msg = v["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains(&format!("'{name}'")) && msg.contains("#!define"),
+                "the refusal must say why: {v}"
+            );
+        }
+    }
+    // a quoted name is a string: no define reaches it
+    let (prepared, renamed) = ask(4, 11);
+    assert_eq!(prepared["result"]["placeholder"], "R", "{prepared}");
+    assert_eq!(
+        edits_of(&renamed, &uri),
+        vec![
+            (4, 11, 12, "NEWNAME".to_string()),
+            (8, 7, 8, "NEWNAME".to_string()),
+        ],
+        "{renamed}"
+    );
+    // nor is a route given a name that a define replaces
+    let onto = request(
+        &mut stdin,
+        &rx,
+        90,
+        "textDocument/rename",
+        serde_json::json!({"textDocument":{"uri":uri},"position":{"line":6,"character":8},"newName":"D"}),
+    );
+    let msg = onto["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("'D'") && msg.contains("#!define"),
+        "the refusal must say why: {onto}"
+    );
+}
+
+#[test]
+fn renaming_a_route_rewrites_the_strings_that_name_it() {
+    let text = "loadmodule \"ims_registrar_scscf.so\"\nrequest_route {\n    async_route(\"RESUME\", \"4\");\n    t_continue(\"$var(i)\", \"$var(l)\", 'RESUME');\n    jsonrpc_request(\"m\", \"RESUME\", \"RESUME\", \"RESUME\", \"$var(x)\");\n    http_async_query(\"RESUME\", \"RESUME\");\n    save(\"RESUME\", \"location\");\n    xlog(\"RESUME\");\n    async_route(\"RESUME$var(n)\", \"4\");\n    async_route(\"RESUME\" + \"2\", \"4\");\n}\nroute[RESUME] { exit; }\n";
+    let new = |l: u64, c: u64| (l, c, c + 6, "NEXT".to_string());
+    let rename = |tag: &str, text: &str| {
+        let (_base, _child, rx, mut stdin, uri) = boot(tag, serde_json::json!({}), text);
+        let v = request(
+            &mut stdin,
+            &rx,
+            40,
+            "textDocument/rename",
+            serde_json::json!({"textDocument":{"uri":uri},"position":{"line":11,"character":7},"newName":"NEXT"}),
+        );
+        let refs = request(
+            &mut stdin,
+            &rx,
+            41,
+            "textDocument/references",
+            serde_json::json!({"textDocument":{"uri":uri},"position":{"line":11,"character":7},
+                "context":{"includeDeclaration":true}}),
+        );
+        (
+            edits_of(&v, &uri),
+            refs["result"].as_array().map_or(0, Vec::len),
+        )
+    };
+    let want = vec![
+        new(2, 17),
+        new(3, 38),
+        new(4, 36),
+        new(4, 46),
+        new(5, 32),
+        new(6, 10),
+        new(11, 6),
+    ];
+    assert_eq!(rename("rename-strings", text), (want.clone(), want.len()));
+    // registrar's `save` takes a location table first, not a route
+    let text = text.replace("ims_registrar_scscf", "registrar");
+    let without_save: Vec<_> = want.into_iter().filter(|e| e.0 != 6).collect();
+    let n = without_save.len();
+    assert_eq!(rename("rename-save", &text), (without_save, n));
+}
+
+#[test]
+fn definition_stays_in_the_namespace_of_the_name() {
+    let text = "include_file \"inc.cfg\"\nrequest_route {\n    t_on_failure(\"fwd\");\n    t_on_reply(\"gone\");\n    route(fwd);\n}\nfailure_route[fwd] { exit; }\n";
+    let (base, _child, rx, mut stdin, uri) = boot("def-kind", serde_json::json!({}), text);
+    let inc = base.join("inc.cfg");
+    std::fs::write(&inc, "\nroute[fwd] { exit; }\nroute[gone] { exit; }\n")
+        .expect("the test can write its file");
+    let mut id = 50;
+    let mut target = |line: u32, character: u32| {
+        id += 1;
+        let v = request(
+            &mut stdin,
+            &rx,
+            id,
+            "textDocument/definition",
+            serde_json::json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}}),
+        );
+        (
+            v["result"]["uri"].as_str().unwrap_or("").to_string(),
+            v["result"]["range"]["start"]["line"].as_u64(),
+        )
+    };
+    let inc_uri = format!("file://{}", inc.display());
+    assert_eq!(target(2, 19), (uri.clone(), Some(6)), "t_on_failure");
+    assert_eq!(
+        target(6, 15),
+        (uri.clone(), Some(6)),
+        "the block's own name"
+    );
+    assert_eq!(target(3, 17), (String::new(), None), "no onreply_route");
+    assert_eq!(target(4, 11), (inc_uri, Some(1)), "route()");
 }

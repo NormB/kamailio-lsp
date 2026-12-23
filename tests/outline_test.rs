@@ -9,7 +9,7 @@
 //! `loadmodule`, so neither is nested under another: an outline parent
 //! must contain its children.  Each branch of an `#!ifdef` folds.
 
-use kamailio_lsp::outline::{FoldKind, Sym, SymKind, folds, outline, selection_chain};
+use kamailio_lsp::outline::{FoldKind, MAX_NESTING, Sym, SymKind, folds, outline, selection_chain};
 
 const CFG: &str = r#"#!define WITH_X 1
 loadmodule "tm.so"
@@ -268,4 +268,63 @@ fn a_parameter_after_a_blank_line_is_listed_once_with_a_valid_range() {
             }
         }
     }
+}
+
+#[test]
+fn a_brace_opened_in_both_branches_nests_no_later_route() {
+    let text = "request_route {\n#!ifdef T\n    if (proto == TLS) {\n#!else\n    if (proto == TCP) {\n#!endif\n        exit;\n    }\n}\nroute[X] {\n    exit;\n}\n";
+    let top = |text: &str| -> Vec<(String, u32)> {
+        outline(text)
+            .into_iter()
+            .map(|s| (s.name, s.span.end_line))
+            .collect()
+    };
+    assert_eq!(
+        top(text),
+        vec![
+            ("request_route".to_string(), 8),
+            ("route[X]".to_string(), 11)
+        ]
+    );
+    // the branches open a route each and share its end
+    let text = "#!ifdef T\nroute[A] {\n#!else\nroute[B] {\n#!endif\n    exit;\n}\n";
+    assert_eq!(
+        top(text),
+        vec![("route[A]".to_string(), 6), ("route[B]".to_string(), 6)]
+    );
+}
+
+/// How deep the outline's entries nest.
+fn depth(syms: &[Sym]) -> usize {
+    let mut level: Vec<&Sym> = syms.iter().collect();
+    let mut n = 0;
+    while !level.is_empty() {
+        n += 1;
+        level = level.iter().flat_map(|s| s.children.iter()).collect();
+    }
+    n
+}
+
+#[test]
+fn the_outline_and_the_selection_stop_at_a_fixed_depth() {
+    let nested = |n: usize| {
+        format!(
+            "request_route {{\n{}{}\n}}\n",
+            "if(1){".repeat(n),
+            "}".repeat(n)
+        )
+    };
+    // forty blocks deep is reported whole
+    assert_eq!(depth(&outline(&nested(40))), 41);
+    assert_eq!(depth(&outline(&nested(3000))), MAX_NESTING);
+    let text = nested(3000);
+    let middle = text.find('}').expect("the text has a closing brace");
+    let chain = selection_chain(&text, middle);
+    assert_eq!(chain.len(), MAX_NESTING);
+    let last = chain.last().expect("the chain is not empty");
+    assert_eq!(
+        (last.start_line, last.end_line),
+        (0, 3),
+        "the whole document stays the outermost range"
+    );
 }

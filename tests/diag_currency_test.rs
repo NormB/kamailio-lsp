@@ -311,3 +311,79 @@ fn requests_are_answered_while_checks_run() {
     );
     child.kill().ok();
 }
+
+/// The checker's diagnostic belongs to a line, so an edit above it
+/// moves it, and an edit of its own line drops it until the next check.
+#[test]
+fn a_checker_diagnostic_moves_with_its_line() {
+    let (dir, stub, uri) = setup("shift");
+    std::fs::write(dir.join("mode"), "error").expect("the test can write its file");
+    let mut child = Server::new(
+        Command::new(env!("CARGO_BIN_EXE_kamailio-lsp"))
+            .env("KAMAILIO_LSP_BIN", stub.display().to_string())
+            .env("KAMAILIO_LSP_ANALYZER_DEBOUNCE_MS", "10")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server binary starts"),
+        &dir,
+    );
+    let rx = common::spawn_reader(&mut child);
+    let mut stdin = child
+        .stdin
+        .take()
+        .expect("the server was spawned with a piped stdin");
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+    );
+    common::wait_for(&rx, |v| v["id"] == 1, "init");
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+        "textDocument":{"uri":uri,"languageId":"kamailio-cfg","version":1,"text":"request_route { exit; }\n# end\n"}}}),
+    );
+    let lines_at = |version: i64| -> Vec<u64> {
+        let d = common::wait_for(
+            &rx,
+            |v| {
+                v["method"] == "textDocument/publishDiagnostics"
+                    && v["params"]["version"] == version
+            },
+            "publish",
+        );
+        d["params"]["diagnostics"]
+            .as_array()
+            .expect("the field is a JSON array")
+            .iter()
+            .map(|d| {
+                d["range"]["start"]["line"]
+                    .as_u64()
+                    .expect("an LSP position field is a number")
+            })
+            .collect()
+    };
+    // the stub reports line 1 of the file, 0 here
+    assert_eq!(lines_at(1), vec![0]);
+    for (version, text, want) in [
+        // three lines above it
+        (2, "#\n#\n#\nrequest_route { exit; }\n# end\n", vec![3]),
+        // one of them gone
+        (3, "#\n#\nrequest_route { exit; }\n# end\n", vec![2]),
+        // an edit below it
+        (4, "#\n#\nrequest_route { exit; }\n# END\n", vec![2]),
+        // its own line edited
+        (5, "#\n#\nrequest_route { drop; }\n# END\n", vec![]),
+        // nothing brings it back but a new check
+        (6, "#\n#\nrequest_route { exit; }\n# END\n", vec![]),
+    ] {
+        common::write_msg(
+            &mut stdin,
+            &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":version},
+            "contentChanges":[{"text":text}]}}),
+        );
+        assert_eq!(lines_at(version), want, "version {version}");
+    }
+}

@@ -77,46 +77,43 @@ fn actions(
         .unwrap_or_default()
 }
 
-/// Apply a `WorkspaceEdit`'s line-oriented edits to `text`, the way a
-/// client does: last edit first, so earlier ranges stay valid.
+/// Apply a `WorkspaceEdit` to `text` as a client does: every range is
+/// read against the original text, and a position past the end is the
+/// end.  The texts here are ASCII, so a column is a byte.
 fn apply(text: &str, action: &serde_json::Value, uri: &str) -> String {
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut edits: Vec<&serde_json::Value> = action["edit"]["changes"][uri]
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let offset = |p: &serde_json::Value| {
+        let at = |k: &str| p[k].as_u64().expect("an LSP position field is a number") as usize;
+        starts
+            .get(at("line"))
+            .map_or(text.len(), |s| (s + at("character")).min(text.len()))
+    };
+    let mut edits: Vec<(usize, usize, &str)> = action["edit"]["changes"][uri]
         .as_array()
         .expect("edits")
         .iter()
+        .map(|e| {
+            (
+                offset(&e["range"]["start"]),
+                offset(&e["range"]["end"]),
+                e["newText"]
+                    .as_str()
+                    .expect("a text edit carries its new text"),
+            )
+        })
         .collect();
-    edits.sort_by_key(|e| {
-        std::cmp::Reverse(
-            e["range"]["start"]["line"]
-                .as_u64()
-                .expect("an LSP position field is a number"),
-        )
-    });
-    for e in edits {
-        let s = e["range"]["start"]["line"]
-            .as_u64()
-            .expect("an LSP position field is a number") as usize;
-        let el = e["range"]["end"]["line"]
-            .as_u64()
-            .expect("an LSP position field is a number") as usize;
-        let ec = e["range"]["end"]["character"]
-            .as_u64()
-            .expect("an LSP position field is a number");
-        let new = e["newText"]
-            .as_str()
-            .expect("a text edit carries its new text");
-        if ec == 0 && el > s {
-            // a whole-line range: replace those lines outright
-            lines.splice(s..el, new.lines().map(str::to_string));
-        } else if ec == 0 && el == s {
-            // an insertion at the start of a line
-            lines.splice(s..s, new.lines().map(str::to_string));
-        } else {
-            lines.splice(s..=el, new.lines().map(str::to_string));
-        }
+    edits.sort();
+    let mut out = String::new();
+    let mut from = 0;
+    for (start, end, new) in edits {
+        assert!(start >= from, "edits of one document must not overlap");
+        out.push_str(&text[from..start]);
+        out.push_str(new);
+        from = end;
     }
-    lines.join("\n") + "\n"
+    out + &text[from..]
 }
 
 #[test]
@@ -161,7 +158,7 @@ fn duplicate_loadmodules_can_be_removed_and_the_result_is_clean() {
         .iter()
         .find(|a| a["kind"] == "source.organizeImports")
         .expect("an organize action");
-    assert_eq!(organize["title"], "Remove 1 duplicate loadmodule line");
+    assert_eq!(organize["title"], "Remove 1 duplicate loadmodule");
 
     let out = apply(src, organize, &uri);
     assert_eq!(
@@ -185,5 +182,141 @@ fn a_document_without_duplicates_offers_no_removal() {
         !acts.iter().any(|a| a["kind"] == "source.organizeImports"),
         "{acts:?}"
     );
+    let _ = child.kill();
+}
+
+/// The text after the duplicate-loadmodule action, or `None` when the
+/// server offers none.
+fn deduplicated(tag: &str, src: &str) -> Option<String> {
+    let (_scratch, _child, rx, mut stdin, uri) = boot(tag, src);
+    actions(&mut stdin, &rx, &uri, 2, 0, 0)
+        .iter()
+        .find(|a| a["kind"] == "source.organizeImports")
+        .map(|a| apply(src, a, &uri))
+}
+
+#[test]
+fn a_load_is_a_duplicate_only_where_the_first_is_read_too() {
+    let tail = "request_route {\n    exit;\n}\n";
+    // the other branch, another symbol, the opposite test, and an
+    // earlier load that only some runs read
+    for (i, head) in [
+        "#!ifdef X\nloadmodule \"sl.so\"\n#!else\nloadmodule \"sl.so\"\n#!endif\n",
+        "#!ifdef X\nloadmodule \"sl.so\"\n#!endif\n#!ifdef Y\nloadmodule \"sl.so\"\n#!endif\n",
+        "#!ifdef X\nloadmodule \"sl.so\"\n#!endif\n#!ifndef X\nloadmodule \"sl.so\"\n#!endif\n",
+        "#!ifdef X\nloadmodule \"sl.so\"\n#!endif\nloadmodule \"sl.so\"\n",
+        "#!ifdef X\nloadmodule \"sl.so\"\n#!endif\n#!define X\n#!ifdef X\nloadmodule \"sl.so\"\n#!endif\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            deduplicated(&format!("cond{i}"), &format!("{head}{tail}")),
+            None,
+            "{head}"
+        );
+    }
+    // read whenever the first is: a duplicate
+    for (i, (head, want)) in [
+        (
+            "loadmodule \"sl.so\"\n#!ifdef X\nloadmodule \"sl.so\"\n#!endif\n",
+            "loadmodule \"sl.so\"\n#!ifdef X\n#!endif\n",
+        ),
+        (
+            "#!ifdef X\nloadmodule \"sl.so\"\n#!endif\n#!ifdef X\nloadmodule \"sl.so\"\n#!endif\n",
+            "#!ifdef X\nloadmodule \"sl.so\"\n#!endif\n#!ifdef X\n#!endif\n",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            deduplicated(&format!("dup{i}"), &format!("{head}{tail}")),
+            Some(format!("{want}{tail}")),
+            "{head}"
+        );
+    }
+}
+
+#[test]
+fn removing_a_duplicate_leaves_the_rest_of_its_line() {
+    let tail = "\nrequest_route {\n    exit;\n}\n";
+    for (i, (head, want)) in [
+        (
+            "loadmodule \"sl.so\"; loadmodule \"tm.so\"; loadmodule \"sl.so\"",
+            "loadmodule \"sl.so\"; loadmodule \"tm.so\";",
+        ),
+        (
+            "loadmodule \"sl.so\"\nloadmodule \"sl.so\"; loadmodule \"tm.so\"",
+            "loadmodule \"sl.so\"\n loadmodule \"tm.so\"",
+        ),
+        (
+            "loadmodule \"sl.so\"\nloadmodule \"sl.so\" # why",
+            "loadmodule \"sl.so\"\n # why",
+        ),
+        (
+            "loadmodule \"sl.so\"\nloadmodule(\n  \"sl.so\"\n);\ndebug=2",
+            "loadmodule \"sl.so\"\ndebug=2",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            deduplicated(&format!("line{i}"), &format!("{head}{tail}")),
+            Some(format!("{want}{tail}")),
+            "{head}"
+        );
+    }
+}
+
+/// Upstream's websocket example loads `xhttp.so` under WITH_JSONRPC,
+/// which it does not define, and again under WITH_WEBSOCKET, which it
+/// does.  Neither load may go.
+#[test]
+fn upstreams_websocket_example_keeps_its_loads() {
+    let tree = common::required_env("KAMAILIO_LSP_TEST_TREE");
+    let src = std::fs::read_to_string(
+        std::path::Path::new(&tree).join("misc/examples/webrtc/kamailio-default-websocket.cfg"),
+    )
+    .expect("the pinned tree ships the example");
+    assert_eq!(src.matches("loadmodule \"xhttp.so\"").count(), 2);
+    assert_eq!(deduplicated("websocket", &src), None);
+}
+
+#[test]
+fn an_extraction_keeps_a_crlf_document_crlf() {
+    let src = "request_route {\r\n    xlog(\"one\");\r\n    xlog(\"two\");\r\n    exit;\r\n}\r\n";
+    let (_scratch, _child, rx, mut stdin, uri) = boot("crlf", src);
+    let acts = actions(&mut stdin, &rx, &uri, 2, 1, 3);
+    let extract = acts
+        .iter()
+        .find(|a| a["kind"] == "refactor.extract")
+        .expect("an extract action");
+    assert_eq!(
+        apply(src, extract, &uri),
+        "request_route {\r\n    route(EXTRACTED);\r\n    exit;\r\n}\r\nroute[EXTRACTED] {\r\n    xlog(\"one\");\r\n    xlog(\"two\");\r\n}\r\n"
+    );
+}
+
+/// Clicking a line number selects from its first column to the first
+/// column of the next line.
+#[test]
+fn one_whole_line_can_be_extracted_and_a_cursor_cannot() {
+    let src = "loadmodule \"sl.so\"\nrequest_route {\n    xlog(\"one\");\n    exit;\n}\n";
+    let (_scratch, mut child, rx, mut stdin, uri) = boot("extract-line", src);
+    let mut offered = |id, from, to| {
+        actions(&mut stdin, &rx, &uri, id, from, to)
+            .into_iter()
+            .find(|a| a["kind"] == "refactor.extract")
+    };
+    let extract = offered(2, 2, 3).expect("an extract action for one line");
+    assert_eq!(
+        apply(src, &extract, &uri),
+        "loadmodule \"sl.so\"\nrequest_route {\n    route(EXTRACTED);\n    exit;\n}\n\
+         route[EXTRACTED] {\n    xlog(\"one\");\n}\n",
+        "only the selected line moves"
+    );
+    assert!(offered(3, 2, 2).is_none(), "a cursor selects nothing");
     let _ = child.kill();
 }

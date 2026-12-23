@@ -9,6 +9,9 @@ import {
 } from 'vscode-languageclient/node';
 
 let client: LanguageClient | undefined;
+/// The last start or stop asked for.  Each waits for the one before it,
+/// so two servers never run at once.
+let lifecycle: Promise<void> = Promise.resolve();
 /// What the server says it is judging `modparam` names against.
 /// Shown only while a Kamailio config is in front of the user: a
 /// permanent item would be noise in every other editor.
@@ -18,14 +21,15 @@ let catalogueText: string | undefined;
 const KAMAILIO_LANGUAGE = 'kamailio-cfg';
 
 /// Show the item when the active editor is a Kamailio config and the
-/// server has said what it is using; hide it otherwise.
+/// server has said what it is using; hide it otherwise, and while there
+/// is no server.
 function refreshCatalogueStatus(): void {
     if (!catalogueStatus) {
         return;
     }
     const active = vscode.window.activeTextEditor;
     const relevant = active?.document?.languageId === KAMAILIO_LANGUAGE;
-    if (!relevant) {
+    if (!relevant || !client) {
         catalogueStatus.hide();
         return;
     }
@@ -68,6 +72,7 @@ function serverCommand(context: vscode.ExtensionContext): string {
     return configured;
 }
 
+/** The one place a client is made, with everything it listens for. */
 function buildClient(context: vscode.ExtensionContext): LanguageClient {
     const cfg = vscode.workspace.getConfiguration('kamailioLsp');
     const diagnosticsWanted = cfg.get<boolean>('diagnostics.enable', true);
@@ -104,12 +109,22 @@ function buildClient(context: vscode.ExtensionContext): LanguageClient {
             kamailioVersion: cfg.get<string>('kamailioVersion', ''),
         },
     };
-    return new LanguageClient(
+    const built = new LanguageClient(
         'kamailioLsp',
         'Kamailio LSP',
         serverOptions,
         clientOptions,
     );
+    // the server names its catalogue once it is settled, and again
+    // whenever it changes
+    built.onNotification(
+        'kamailioLsp/catalogue',
+        (p: { describe?: string }) => {
+            catalogueText = p?.describe;
+            refreshCatalogueStatus();
+        },
+    );
+    return built;
 }
 
 /** Give an included fragment the language its root has.
@@ -165,22 +180,42 @@ function associateOpenDocuments(): void {
     }
 }
 
-async function restart(context: vscode.ExtensionContext): Promise<void> {
-    if (client) {
-        await client.stop();
+async function stop(): Promise<void> {
+    const old = client;
+    client = undefined;
+    catalogueText = undefined;
+    refreshCatalogueStatus();
+    try {
+        await old?.stop();
+    } catch {
+        // a client whose server never came up has nothing to stop
     }
-    client = buildClient(context);
-    await client.start();
-    associateOpenDocuments();
+}
+
+/** Stop the running server, if any, and start one with the settings as
+ *  they are now, unless the extension is disabled. */
+function restart(context: vscode.ExtensionContext): Promise<void> {
+    lifecycle = lifecycle.then(async () => {
+        await stop();
+        if (!vscode.workspace
+            .getConfiguration('kamailioLsp')
+            .get<boolean>('enable', true)) {
+            return;
+        }
+        client = buildClient(context);
+        refreshCatalogueStatus();
+        try {
+            await client.start();
+        } catch {
+            // the client has shown the error; the next restart tries again
+            return;
+        }
+        associateOpenDocuments();
+    });
+    return lifecycle;
 }
 
 export function activate(context: vscode.ExtensionContext) {
-    if (!vscode.workspace
-        .getConfiguration('kamailioLsp')
-        .get<boolean>('enable', true)) {
-        return;
-    }
-    client = buildClient(context);
     catalogueStatus = vscode.window.createStatusBarItem(
         vscode.StatusBarAlignment.Right,
         100,
@@ -192,18 +227,7 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         vscode.window.onDidChangeActiveTextEditor(() => refreshCatalogueStatus()),
     );
-    void client.start().then(() => {
-        // the server names its catalogue once it is settled, and again
-        // whenever it changes
-        client?.onNotification(
-            'kamailioLsp/catalogue',
-            (p: { describe?: string }) => {
-                catalogueText = p?.describe;
-                refreshCatalogueStatus();
-            },
-        );
-        return associateOpenDocuments();
-    });
+    void restart(context);
     context.subscriptions.push(
         vscode.workspace.onDidOpenTextDocument((d) => void associateIfIncluded(d)),
     );
@@ -212,9 +236,6 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         vscode.workspace.onDidGrantWorkspaceTrust(() => void restart(context)),
     );
-    // settings changed: the paths that shape initialization need a
-    // restart; the runtime toggles are pushed to the running server
-    // via workspace/didChangeConfiguration instead
     // one key turns the popups off and the same key turns them back
     // on; written to the workspace when there is one, so it does not
     // silently change every other project the reader opens
@@ -227,13 +248,9 @@ export function activate(context: vscode.ExtensionContext) {
             await c.update('assistance', !c.get<boolean>('assistance', true), target);
         }),
     );
-    context.subscriptions.push(
-        vscode.workspace.onDidChangeConfiguration((e) => {
-            if (e.affectsConfiguration('kamailioLsp.assistance')) {
-                refreshCatalogueStatus();
-            }
-        }),
-    );
+    // settings changed: the paths that shape initialization need a
+    // restart; the runtime toggles are pushed to the running server
+    // via workspace/didChangeConfiguration instead
     const restartSettings = [
         'kamailioLsp.enable',
         'kamailioLsp.serverPath',
@@ -251,6 +268,7 @@ export function activate(context: vscode.ExtensionContext) {
             if (!e.affectsConfiguration('kamailioLsp')) {
                 return;
             }
+            refreshCatalogueStatus();
             if (restartSettings.some((s) => e.affectsConfiguration(s))) {
                 void restart(context);
                 return;
@@ -298,6 +316,7 @@ export function activate(context: vscode.ExtensionContext) {
     );
 }
 
-export function deactivate(): Thenable<void> | undefined {
-    return client?.stop();
+export function deactivate(): Thenable<void> {
+    lifecycle = lifecycle.then(stop);
+    return lifecycle;
 }

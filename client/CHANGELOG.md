@@ -2,6 +2,111 @@
 
 All notable changes to the Kamailio Routing Script extension.
 
+## [0.22.10] — 2026-12-22
+
+### Changed
+
+- **`check` runs `kamailio -c` only when you name a binary.**
+  - Was: without `--bin` it looked for `kamailio` on PATH, and exited 2
+    without findings when there was none.
+  - Effect: the analyzer's findings and exit code no longer depend on an
+    installed Kamailio.
+  - Do: pass `--bin kamailio` or set `KAMAILIO_LSP_BIN` to keep the
+    parser check.
+  - Docs: [CLI check mode](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#cli-check-mode).
+- **`install.sh` reads the release to install from `KAMAILIO_LSP_RELEASE`.**
+  - Was: it read `KAMAILIO_LSP_VERSION`, which the server reads as the
+    Kamailio release to check against.
+  - Do: rename the variable where a script sets it for the installer.
+- **The workspace report covers files named as Kamailio configurations.**
+  - Was: every `.cfg`, `.inc` and `.m4` file nothing includes was
+    checked, another program's too.
+  - Effect: `kamailio.cfg`, `kamailio*.cfg`, `*.kamailio.cfg` and open
+    files are reported.
+  - Docs: [Pull diagnostics](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#pull-diagnostics).
+
+### Fixed
+
+- **"Remove duplicate loadmodule" keeps loads in other `#!ifdef` branches.**
+  - Was: it removed a load whose twin was in another branch or under
+    another symbol, and any other code on its line.
+  - Effect: a load goes only when an earlier one is always read with it,
+    and only that statement goes.
+  - Docs: [Refactorings](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#refactorings).
+- **"Extract into a route" declines selections it cannot move safely.**
+  - Was: it moved a `break` out of its loop, took half a statement, and
+    missed a `return` in a file with CRLF line endings.
+  - Effect: it is offered for whole statements, one line included, and
+    the new block uses the file's line endings.
+  - Docs: [Refactorings](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#refactorings).
+- **Renaming a route no longer leaves uses behind.**
+  - Was: names passed to `async_route`, `t_continue` and similar
+    functions kept the old name.
+  - Was: renaming a `#!define` name at a `route()` call broke the call.
+  - Effect: those strings are renamed and listed as references, and a
+    `#!define` name is refused with the reason.
+  - Limit: names in `modparam` values are not found.
+  - Docs: [References, rename, highlights](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#references-rename-highlights).
+- **"Load module" adds the `loadmodule` outside every `#!ifdef`.**
+  - Was: it went after the last load, which could be in a conditional
+    that is not read.
+  - Effect: the module is loaded in every run.
+- **Formatting keeps strings intact and follows `#!ifdef` branches.**
+  - Was: it removed whitespace before a newline inside a string.
+  - Was: a `{` in both branches of a conditional indented the rest of
+    the file one level too deep.
+  - Effect: string and comment text is unchanged, and the outline and
+    call hierarchy read such blocks correctly too.
+  - Docs: [Formatting](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#formatting).
+- **Route warnings match what Kamailio reads in more cases.**
+  - Was: `#!ifdef S` beside `#!ifndef S`, a `#!define` or `#!defenv` name,
+    or a comment before `{` caused false warnings.
+  - Was: a route defined in two files of one configuration was not
+    reported.
+  - Effect: the false warnings are gone, and both files show the
+    duplicate.
+  - Docs: [Preprocessor symbols](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#preprocessor-symbols).
+- **Warnings and errors stay current while you edit.**
+  - Was: parser errors kept their old line after an edit above them.
+  - Was: deleting an include, editing an open include or changing a live
+    setting left old warnings on screen.
+  - Effect: errors move with their line, and the open files affected are
+    refreshed.
+- **Parameter names are right for functions with optional arguments.**
+  - Was: `lookup("location")` was labelled `uri:` instead of `domain:`.
+  - Was: hover, signatures and labels ignored modules loaded in an
+    included file.
+  - Effect: brackets in a signature no longer shift the names.
+  - Docs: [Inlay hints](https://github.com/NormB/kamailio-lsp/blob/main/docs/FEATURES.md#inlay-hints).
+- **Completion offers nothing inside ordinary strings.**
+  - Was: typing `"` in a call listed every function and keyword.
+  - Effect: only strings that take a known name or value offer items.
+  - Effect: an editor without snippet support gets plain names.
+- **Go to definition on a failure route's name opens that failure route.**
+  - Was: it could open a `route` of the same name in an included file.
+  - Effect: only a block of the right kind is opened.
+- **Hover and hints show the exact value of a `#!define`.**
+  - Was: backslashes were removed, and `#!defenv A=B` showed `=B`.
+  - Effect: the value is the text Kamailio uses, and a `defenv` name says
+    its value comes from the environment.
+- **`check` finds the main configuration and `--bin` by relative path.**
+  - Was: `check inc/r.cfg` could report routes the main configuration
+    defines, and a relative `--bin` was not found.
+  - Effect: every spelling of a path gives the same result.
+- **The extension follows `kamailioLsp.enable` without a reload.**
+  - Was: turning it off restarted the server, and turning it on needed a
+    window reload.
+  - Was: after a restart the status bar kept the old release.
+  - Effect: the setting starts and stops the server, and the status bar
+    follows it.
+- **The installers add the extension build that contains the server.**
+  - Was: on Windows the extension had no server to start, and a second
+    run installed the old extension again.
+  - Do: run the installer again if the extension cannot start its server.
+- **A file with thousands of nested braces no longer ends the server.**
+  - Was: opening one overflowed the server's stack.
+  - Limit: the outline shows 50 levels.
+
 ## [0.22.9] — 2026-12-17
 
 ### Security

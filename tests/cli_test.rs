@@ -561,3 +561,111 @@ fn check_says_when_the_include_closure_stops_at_its_bound() {
         assert_eq!(said, warned, "{includes} includes:\n{stdout}");
     }
 }
+
+/// `check` with nothing configured, and a PATH that holds no binary.
+#[test]
+fn check_runs_the_analyzer_alone_when_no_binary_is_configured() {
+    let dir = setup("nobin");
+    let run = |text: &str, args: &[&str]| {
+        std::fs::write(dir.join("n.cfg"), text).expect("the test can write its file");
+        let out = Command::new(env!("CARGO_BIN_EXE_kamailio-lsp"))
+            .current_dir(&dir)
+            .env_remove("KAMAILIO_LSP_BIN")
+            .env("PATH", "/nonexistent")
+            .arg("check")
+            .args(args)
+            .arg("n.cfg")
+            .output()
+            .expect("the server binary starts");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let bad = "request_route {\n    route(MISSING);\n}\n";
+    let (rc, stdout) = run(bad, &[]);
+    assert_eq!(rc, Some(0), "warnings alone exit 0: {stdout}");
+    assert!(stdout.contains("'MISSING' is not defined"), "{stdout}");
+    assert_eq!(run(bad, &["--strict"]).0, Some(1));
+    assert_eq!(
+        run("request_route {\n    exit;\n}\n", &["--strict"]).0,
+        Some(0)
+    );
+}
+
+/// A relative `--bin` names a file from where `check` was run; a bare
+/// name is looked up on PATH.
+#[test]
+fn a_relative_bin_is_resolved_where_check_was_run() {
+    let dir = setup("relbin");
+    std::fs::create_dir_all(dir.join("sbin")).expect("the test can create its directory");
+    std::fs::create_dir_all(dir.join("etc")).expect("the test can create its directory");
+    std::fs::write(dir.join("etc/a.cfg"), "request_route {\n    exit;\n}\n")
+        .expect("the test can write its file");
+    let stub = dir.join("sbin/kam-stub");
+    std::fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("the test can write its file");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+        .expect("the test can make its stub executable");
+    let path = format!("{}:/usr/bin:/bin", dir.join("sbin").display());
+    for bin in ["./sbin/kam-stub", "sbin/kam-stub", "kam-stub"] {
+        for by_flag in [true, false] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_kamailio-lsp"));
+            cmd.current_dir(&dir).env("PATH", &path).arg("check");
+            if by_flag {
+                cmd.env_remove("KAMAILIO_LSP_BIN").args(["--bin", bin]);
+            } else {
+                cmd.env("KAMAILIO_LSP_BIN", bin);
+            }
+            let out = cmd
+                .arg("etc/a.cfg")
+                .output()
+                .expect("the server binary starts");
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{bin}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+/// A fragment is analysed in its root's context however its path is
+/// spelled.
+#[test]
+fn a_fragment_finds_its_root_by_any_spelling_of_its_path() {
+    let dir = setup("spell");
+    std::fs::create_dir_all(dir.join("p/inc")).expect("the test can create its directory");
+    std::fs::write(
+        dir.join("p/kamailio.cfg"),
+        "include_file \"inc/r.cfg\"\nroute[HELPER] { exit; }\nrequest_route { route(SUB); }\n",
+    )
+    .expect("the test can write its file");
+    std::fs::write(
+        dir.join("p/inc/r.cfg"),
+        "route[SUB] {\n    route(HELPER);\n}\n",
+    )
+    .expect("the test can write its file");
+    let absolute = dir.join("p/inc/r.cfg").display().to_string();
+    for (cwd, file) in [
+        ("p", "inc/r.cfg"),
+        ("p", "./inc/r.cfg"),
+        ("p/inc", "r.cfg"),
+        ("p/inc", "../inc/r.cfg"),
+        ("p", absolute.as_str()),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_kamailio-lsp"))
+            .current_dir(dir.join(cwd))
+            .env("KAMAILIO_LSP_BIN", "")
+            .args(["check", "--strict", file])
+            .output()
+            .expect("the server binary starts");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{cwd}: {file}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}

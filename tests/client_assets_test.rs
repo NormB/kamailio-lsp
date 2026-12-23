@@ -2,6 +2,8 @@
 //! 256x256 PNG with an alpha channel (the marketplace renders icons
 //! on light and dark surfaces), and the manifest must reference it.
 
+mod common;
+
 fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
@@ -283,4 +285,162 @@ fn untrusted_workspaces_restrict_every_execution_vector() {
             "{key} must be restricted in untrusted workspaces: {restricted:?}"
         );
     }
+}
+
+/// The workspace sweep reports files by the names the extension claims,
+/// and the server cannot read the manifest at run time.
+#[test]
+fn the_server_knows_the_file_names_the_manifest_claims() {
+    use kamailio_lsp::logic::{FILE_NAME_PATTERNS, FILE_NAMES, named_as_config};
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/client/package.json"))
+            .expect("the manifest is in the repository"),
+    )
+    .expect("the manifest is JSON");
+    let lang = &manifest["contributes"]["languages"][0];
+    assert_eq!(lang["filenames"], serde_json::json!(FILE_NAMES));
+    assert_eq!(
+        lang["filenamePatterns"],
+        serde_json::json!(FILE_NAME_PATTERNS)
+    );
+    for (name, want) in [
+        ("kamailio.cfg", true),
+        ("kamailio-edge.cfg", true),
+        ("edge.kamailio.cfg", true),
+        ("haproxy.cfg", false),
+        ("my-kamailio.cfg", false),
+        ("kamailio.cfg.bak", false),
+        ("kamailio.inc", false),
+    ] {
+        assert_eq!(
+            named_as_config(std::path::Path::new("/etc/x").join(name).as_path()),
+            want,
+            "{name}"
+        );
+    }
+}
+
+/// Run `install.sh` with stand-ins for the network, the machine and the
+/// editor.  `missing` is a file name the release does not have.  Returns
+/// the exit status and what was fetched and installed.
+fn run_installer(tag: &str, machine: (&str, &str), missing: &str) -> (bool, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = common::Scratch::new(&format!("kamlsp-install-{tag}"));
+    let bin = scratch.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("the test can create its directory");
+    let log = scratch.path().join("log");
+    let stub = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("the test can write a stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("the test can make its stub executable");
+    };
+    stub(
+        "curl",
+        "for a in \"$@\"; do\n  [ \"$prev\" = -o ] && out=$a\n  prev=$a\ndone\nurl=$prev\n\
+         echo \"get ${url##*/}\" >> \"$LOG\"\n\
+         [ \"${url##*/}\" = \"$MISSING\" ] && exit 22\n\
+         [ -n \"${out:-}\" ] || { echo '\"tag_name\": \"v9.9.9\"'; exit 0; }\n: > \"$out\"",
+    );
+    stub(
+        "uname",
+        &format!(
+            "case $1 in -s) echo {} ;; *) echo {} ;; esac",
+            machine.0, machine.1
+        ),
+    );
+    stub("tar", ": > \"$2/kamailio-lsp\"");
+    stub("code", "echo \"install $1\" >> \"$LOG\"");
+    let out = std::process::Command::new("/bin/sh")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", scratch.path())
+        .env("LOG", &log)
+        .env("MISSING", missing)
+        // the server reads this one, as the Kamailio release
+        .env("KAMAILIO_LSP_VERSION", "6.1.5")
+        .env(
+            "KAMAILIO_LSP_RELEASE",
+            if tag == "latest" { "" } else { "v1.2.3" },
+        )
+        .output()
+        .expect("sh runs");
+    let log = std::fs::read_to_string(&log).unwrap_or_default();
+    (
+        out.status.success(),
+        log.lines().map(str::to_string).collect(),
+    )
+}
+
+#[test]
+fn the_unix_installer_takes_the_build_that_carries_the_server() {
+    for (tag, machine, server, ext) in [
+        (
+            "linux",
+            ("Linux", "x86_64"),
+            "x86_64-linux-gnu",
+            "linux-x64",
+        ),
+        (
+            "linux-arm",
+            ("Linux", "aarch64"),
+            "aarch64-linux-gnu",
+            "linux-arm64",
+        ),
+        ("mac", ("Darwin", "x86_64"), "x86_64-darwin", "darwin-x64"),
+        (
+            "mac-arm",
+            ("Darwin", "arm64"),
+            "aarch64-darwin",
+            "darwin-arm64",
+        ),
+    ] {
+        let (ok, log) = run_installer(tag, machine, "");
+        assert!(ok, "{tag}: {log:?}");
+        assert_eq!(
+            log,
+            vec![
+                format!("get kamailio-lsp-v1.2.3-{server}.tar.gz"),
+                format!("get kamailio-lsp-ext-v1.2.3-{ext}.vsix"),
+                "install --install-extension".to_string(),
+            ],
+            "{tag}"
+        );
+    }
+    // the universal build only where that one does not exist
+    let (ok, log) = run_installer(
+        "universal",
+        ("Linux", "x86_64"),
+        "kamailio-lsp-ext-v1.2.3-linux-x64.vsix",
+    );
+    assert!(ok, "{log:?}");
+    assert_eq!(log[2], "get kamailio-lsp-ext-v1.2.3.vsix");
+    // with no release named, the newest is asked for
+    let (ok, log) = run_installer("latest", ("Linux", "x86_64"), "");
+    assert!(ok, "{log:?}");
+    assert_eq!(log[0], "get latest");
+    assert_eq!(log[1], "get kamailio-lsp-v9.9.9-x86_64-linux-gnu.tar.gz");
+}
+
+/// Nothing here runs PowerShell, so the Windows script is held to its
+/// text: which build it fetches, and that it keeps no copy.
+#[test]
+fn the_windows_installer_takes_the_build_that_carries_the_server() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/install.ps1"))
+        .expect("the installer is in the repository");
+    assert!(text.contains("\"kamailio-lsp-ext-$tag-win32-$extArch.vsix\""));
+    assert!(text.contains("{ 'aarch64', 'arm64' } else { 'x86_64', 'x64' }"));
+    assert!(
+        !text.contains("kamailio-lsp-ext-$tag.vsix"),
+        "the universal build has no server"
+    );
+    assert!(
+        !text.contains("Test-Path $vsix"),
+        "a copy left by an earlier run must not be installed again"
+    );
+    assert!(
+        text.contains("Remove-Item $vsix"),
+        "the download is deleted"
+    );
 }

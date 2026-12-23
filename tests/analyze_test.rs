@@ -651,3 +651,53 @@ fn a_pseudo_variable_nested_in_another_is_still_reported() {
         .collect();
     assert_eq!(got, vec!["$var(x)", "$hdr", "$var(n)"]);
 }
+
+#[test]
+fn a_comment_in_a_route_header_does_not_hide_the_block() {
+    // `kamailio -c` 6.1.5 reports a second `route[A] # x\n{` as a
+    // `duplicate route`, so each of these is a definition
+    let text = "route[A] # relay {\n{\n    exit;\n}\nroute[B] /* c */ {\n    exit;\n}\nroute /* c */ [C /* d */] {\n    exit;\n}\n# route[D] {\n";
+    let got: Vec<_> = route_blocks(text)
+        .into_iter()
+        .map(|b| (b.name, b.line, b.name_col, b.end_line))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("A".to_string(), 0, 6, 3),
+            ("B".to_string(), 4, 6, 6),
+            ("C".to_string(), 7, 15, 9),
+        ]
+    );
+}
+
+#[test]
+fn the_branches_of_a_conditional_are_alternatives() {
+    let ends = |text: &str| -> Vec<(String, u32)> {
+        route_blocks(text)
+            .into_iter()
+            .map(|b| (b.name, b.end_line))
+            .collect()
+    };
+    let one = |n: &str, l: u32| (n.to_string(), l);
+    // opened in both branches, closed once
+    let text = "route[A] {\n#!ifdef S\n    if (1) {\n#!else\n    if (2) {\n#!endif\n    }\n}\nroute[B] { exit; }\n";
+    assert_eq!(ends(text), vec![one("A", 7), one("B", 8)]);
+    // the header itself in both branches
+    let text =
+        "#!ifdef S\nroute[A] {\n#!else\nroute[B] {\n#!endif\n    exit;\n}\nroute[C] { exit; }\n";
+    assert_eq!(ends(text), vec![one("A", 6), one("B", 6), one("C", 7)]);
+    // closed in both branches: the block reaches the last of them
+    let text = "route[A] {\n#!ifdef S\n    route(X);\n}\n#!else\n    route(Y);\n}\n#!endif\nroute[C] { exit; }\n";
+    assert_eq!(ends(text), vec![one("A", 6), one("C", 8)]);
+    // the same one conditional deeper
+    let text = "#!ifdef T\n#!else\nroute[A] {\n#!ifdef S\n    if (1) {\n#!else\n    if (2) {\n#!endif\n    }\n}\n#!endif\nroute[B] { exit; }\n";
+    assert_eq!(ends(text), vec![one("A", 9), one("B", 11)]);
+    // opened in the second branch only
+    let text =
+        "route[A] {\n#!ifdef S\n#!else\n    if (2) {\n#!endif\n    }\n}\nroute[B] { exit; }\n";
+    assert_eq!(ends(text), vec![one("A", 6), one("B", 7)]);
+    // a stray `#!else` or `#!endif` changes nothing
+    let text = "#!else\nroute[A] {\n#!endif\n    exit;\n}\n";
+    assert_eq!(ends(text), vec![one("A", 4)]);
+}

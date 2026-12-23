@@ -16,11 +16,16 @@ Two complementary layers:
   newer save supersedes an in-flight check (the stale child process
   is killed — latest wins). Checks run from the config's own
   directory, so relative includes resolve as in the CLI.
+  Between checks an error moves with its line; editing the line itself
+  removes it until the next save.
   Automatically off in untrusted workspaces (checking a config loads
   its modules, which executes code).
 - **Analyzer warnings** — fast, between saves, as you type
   (debounced): `route(NAME)` calls whose target is defined nowhere in
-  the file or its includes, and duplicate route definitions. Source
+  the file or its includes, and duplicate route definitions. A route
+  that two files of one configuration define is reported in both, each
+  naming the other file. An edit in an open file also refreshes the
+  other open files that include it. Source
   `kamailio-lsp`, severity warning; toggle with
   `kamailioLsp.diagnostics.analyzer`.
 
@@ -44,10 +49,12 @@ source tree (result cached per tree):
 
 Function completions insert **snippets** — the cursor lands between
 the parentheses (`t_relay(│)`) — disable with
-`kamailioLsp.completion.snippets`. Single quotes work wherever double
+`kamailioLsp.completion.snippets`. An editor that does not declare
+snippet support gets the plain name. Single quotes work wherever double
 quotes do (`loadmodule 'tm`, `modparam('tm', '`, `route('`): the lexer
 makes a string of either. Inside a `#`, `//` or `/* */` comment nothing
-is offered — nothing typed there is code. Duplicate labels are collapsed,
+is offered — nothing typed there is code. A string offers only what the
+table lists for it. Duplicate labels are collapsed,
 keeping the most informative item. Modules loaded and routes defined
 in `include_file`/`import_file` files count — the closure is followed
 (open editor buffers preferred over disk).
@@ -65,7 +72,10 @@ behind it is `kamailioLsp.assistance`.
 
 Type `(` or `,` inside a call and the function's signature pops up
 with the active parameter highlighted — module exports first, then
-core functions. Commas inside strings don't advance the parameter.
+core functions. Where two modules export one name, the module the
+configuration loads decides, in whichever of its files the `loadmodule`
+is; hover and inlay hints do the same. Commas inside strings don't
+advance the parameter.
 
 #### Hover, go to definition, document symbols
 
@@ -105,13 +115,16 @@ documentation — and any routing block (`request_route`,
 (`if`, `switch`, `while`, `else`), which come from the cookbook's
 "Routing Blocks" and "Script Statements" sections; **Ctrl+Click** a
 `route(NAME)` reference to jump to
-its definition — including definitions that live in an included file;
+its definition — including definitions that live in an included file —
+or the name in `t_on_failure("NAME")` to the `failure_route[NAME]` it
+arms;
 **Ctrl+Shift+O** lists every route block with its full extent, every
 `loadmodule`, every `modparam` (its module shown beside it), every
 top-level parameter assignment (a `socket = { ... }` block is one
 entry) and every `#!define`d name. The blocks inside a route — `if`,
 `else`, `switch`, `while` — nest under it, named by their condition,
-so the outline and the breadcrumbs know which block you are in.
+so the outline and the breadcrumbs know which block you are in. Blocks
+nested more than 50 deep are left out.
 Selecting an entry highlights the route's name, not just the keyword.
 
 #### References, rename, highlights
@@ -125,10 +138,21 @@ route under the cursor are highlighted, the definition as a write.
 What counts as a use of a name:
 
 - **Request routes** (`route[X]`) are used by `route(X)`, and by a
-  `#!define` whose value is `X` when that define is itself a
-  `route(...)` target: with `#!define R X`, renaming `route[X]` also
+  `#!define` whose value is `X` when that define is itself used as a
+  route name: with `#!define R X`, renaming `route[X]` also
   rewrites the define's value, so `route(R)` still reaches it.
-  References list that value too.
+  References list that value and the `route(R)` calls too.
+- **Module functions that take a route name** use `route[X]` when the
+  argument is the quoted name alone: `async_route`, `async_ms_route`,
+  `async_task_route`, `async_task_group_route`, `async_task_data`,
+  `async_task_group_data`, `check_route_exists`, `route_if_exists`,
+  `db_foreach`, `http_async_query`, `jsonrpc_request`,
+  `msg_changed_route`, `sr_msg_pull`, `sr_msg_async_pull`,
+  `t_continue`, and those of the `ims_*` modules. `save("X", ...)` is
+  one when `ims_registrar_scscf` is loaded and `registrar` is not.
+  Names given in a `modparam` value, in the options string of
+  `janssonrpc_request`, in a pseudo-variable or in a database are not
+  found.
 - **Failure, onreply and branch routes** are used by the quoted name
   passed to `t_on_failure("X")`, `t_on_reply("X")` and
   `t_on_branch("X")`; renaming the route rewrites the string inside the
@@ -141,11 +165,17 @@ A rename onto a name that is already defined in the same namespace is
 refused with an error naming the file that defines it: `kamailio -c`
 rejects two definitions of one name (`duplicate route`).
 
+An unquoted name that a `#!define` replaces is refused as well, as the
+name to rename and as the new one: with `#!define R X`, `route(R)` calls
+`route[X]`, so rename `X` or edit the define. A quoted `"R"` is not
+replaced and is renamed as written.
+
 **Prepare rename** (`textDocument/prepareRename`): before the rename
 box even opens, the server validates the position — on a renamable
 route name it returns the exact symbol range and the current name as
-placeholder; off-symbol, or on an `event_route` name, the editor
-blocks F2 outright instead of failing afterwards.
+placeholder; off-symbol, on an `event_route` name or on a name a
+`#!define` replaces, the editor blocks F2 outright instead of failing
+afterwards.
 
 #### Include links
 
@@ -334,8 +364,9 @@ explanation anywhere.
 
 **Ctrl+T** searches route definitions across every open file and its
 includes (case-insensitive, capped at 256). Named `route` blocks show
-a **reference count** code lens (counted across the include closure;
-only `route()`-callable blocks get one — `failure_route` and friends
+a **reference count** code lens (calls and the quoted names passed to
+module functions, counted across the include closure; only
+`route()`-callable blocks get one — `failure_route` and friends
 are armed via module functions we don't count); disable with
 `kamailioLsp.codeLens.references`.
 
@@ -350,7 +381,9 @@ textually, before the parser sees anything. The server now reads them:
 - **Completion** offers them wherever code is legal.
 - The **outline** lists them alongside the route blocks.
 - The **analyzer** expands through them, so a route reached by alias
-  is no longer flagged as undefined. It applies them in reading order
+  is no longer flagged as undefined. A define used in a definition
+  (`route[R]`) names the route the same way; a quoted name is not
+  replaced. It applies them in reading order
   the way `pp_define` does: `#!trydef` keeps a value already bound,
   `#!redefine` replaces it, and a value in quotes names the same route
   as the bare word (`#!define R "X"` makes `route(R)` call `route[X]`).
@@ -370,8 +403,14 @@ consequences follow from how the preprocessor works:
   duplicate, and the commented-out `#!ifdef` opens no fold.
 - The same route defined in the `#!ifdef` and the `#!else` branch of
   one conditional is not a duplicate: only one branch is ever read.
-  The same name under two separate conditionals still is, since both
-  symbols can be defined.
+  Nor is it under `#!ifdef S` and a separate `#!ifndef S`, unless `S`
+  can become defined after the `#!ifndef` and before the `#!ifdef`.
+  The same name under tests of two different symbols still is a
+  duplicate, since both can be defined.
+- A block opened in both branches (`if (...) {` in each) is closed by
+  the one `}` after the `#!endif`. The outline, folding, the call
+  hierarchy and the formatter read each branch from where the
+  conditional began.
 
 Every defining form kamailio's `src/core/cfg.lex` recognises is
 collected, behind either prefix (`#!` or `!!`): `define`/`def`,
@@ -379,7 +418,9 @@ collected, behind either prefix (`#!` or `!!`): `define`/`def`,
 `defenv`, `defenvs`, `trydefenv`, `trydefenvs`, plus `substdef` and
 `substdefs` — whose delimited form (`#!substdef "!NAME!value!g"`)
 binds a name as well. A backslash-continued directive is read whole,
-so its continuation lines are part of the value.
+so its continuation lines are part of the value; every other backslash
+stays in it. The `defenv` family takes its value from the environment,
+so the server shows none.
 
 A directive is the prefix followed by one of those keywords (or
 `ifdef`, `ifndef`, `ifexp`, `else`, `endif`, `include_file`,
@@ -406,8 +447,10 @@ special-casing them. A call carrying more arguments than the signature
 documents is hinted as far as the signature goes and no further —
 guessing past the end would be inventing names. Signatures are written
 for humans (`[flags]`), so bracket markers, defaults and leading types
-are stripped to the name; a parameter that reduces to nothing is
-skipped rather than drawn as an empty chip.
+are stripped to the name. A call with fewer arguments than the
+signature leaves out the optional ones, the most deeply bracketed
+first: `xlog("L_INFO", "text")` gets `level:` and `format:`. A parameter
+that reduces to nothing is skipped rather than drawn as an empty chip.
 
 **Preprocessor values.** Each use of a `#!define`d symbol carries what
 it expands to, including inside `#!ifdef`, where the operand is a
@@ -449,7 +492,8 @@ confident wrong answer.
 The lightbulb offers: **Load module 'X'** when the parser reports
 `unknown command, missing loadmodule?` and the catalog knows which
 module exports the function called at that spot (inserted after the
-last `loadmodule`, any load form), and **Create route[x]** for an
+last `loadmodule` outside every conditional, or after the `#!endif`
+when all of them are inside one), and **Create route[x]** for an
 undefined `route(x)` target (a stub with an `exit;` body is appended
 — empty route bodies are not valid Kamailio).
 
@@ -471,20 +515,31 @@ accepting would change what the config does:
 - a selection outside a route body, or covering the block's own
   braces — there is nothing to lift, or lifting it would unbalance
   the file;
-- unbalanced braces inside the selection, for the same reason;
+- unbalanced braces, or half of an `#!ifdef`, inside the selection, for
+  the same reason;
+- part of a statement: the body of a braceless `if` or `while`, an
+  `else` without its `if` or an `if` without its `else`, or an end inside
+  a string or a comment;
+- **a `break`, `case` or `default` whose `while` or `switch` is not in
+  the selection.** Kamailio ends a `break` at the `route()` call, so the
+  loop would go on. A whole loop or `switch` can be extracted;
 - **a `return` in the selection.** `return` leaves the route it is
   written in. Moved into a new route it returns to the *caller*, so
   the statements after the extracted call would start running when
   they did not before. That is a behaviour change no editor should
   make silently, so the action is simply not offered.
 
-Braces and `return` are judged in code position, so a `return` inside
-a string or a comment does not block anything.
+Braces and keywords are judged in code position, so a `return` inside
+a string or a comment does not block anything. The new block uses the
+file's line endings.
 
-**Remove duplicate `loadmodule` lines.** A second `loadmodule` for the
+**Remove duplicate `loadmodule`s.** A second `loadmodule` for the
 same module is not untidiness — the real parser rejects it outright,
-positioned on the second line. The action removes every occurrence
-after the first and **does not reorder anything**: load order decides
+positioned on the second line. The action removes a load when an
+earlier one is read in every run that reads it; loads in two branches
+of a conditional, or under tests of different symbols, all stay. Only
+the statement goes, not other code or a comment on its line. The action
+**does not reorder anything**: load order decides
 module initialisation order and a `modparam` must follow its own
 `loadmodule`, so sorting is not a transformation that can be applied
 blind.
@@ -533,8 +588,8 @@ move the indent depth.
 
 Four things it will not touch:
 
-- **Continuation lines of a multi-line string or block comment** —
-  their leading whitespace is content, not layout.
+- **The inside of a multi-line string or block comment** — its
+  whitespace is content, not layout, at both ends of a line.
 - **`#!` and `!!` preprocessor directives** — Kamailio's preprocessor
   reads these line-wise ahead of the parser, so their column is not
   the formatter's to move. A line that ends in one, including one after
@@ -576,6 +631,11 @@ sweeps the workspace without opening anything. A report carries a
 result id, so asking again for something that has not moved comes back
 `unchanged` instead of resending the same list.
 
+**The workspace sweep reports files named as Kamailio configurations**
+(`kamailio.cfg`, `kamailio*.cfg`, `*.kamailio.cfg`, the names the
+extension claims) and those open in the editor. Another program's `.cfg`
+or an m4 template is not reported.
+
 **Only root configs are reported by the workspace sweep, and the
 include graph decides which those are** — the same graph and the same
 reader the per-document analysis uses, so `inc/../frag.inc` names the
@@ -611,8 +671,9 @@ The server registers for `workspace/didChangeWatchedFiles` on all
 three — configs as `**/*.{cfg,inc,m4}`, the extensions the workspace
 sweep reads, built from the same list — and reacts to each:
 
-- **An include changed** — every open document whose include closure
-  contains that file is re-checked and republished.
+- **An include changed, appeared or was deleted** — every open document
+  whose include closure contains or names that file is re-checked and
+  republished.
 - **The tree or wiki changed** — the catalogue is re-harvested. The
   cache fingerprint is content-aware, so a changed file misses the
   cache by construction rather than by special casing.
@@ -680,8 +741,10 @@ compiled.
 #### CLI check mode
 
 `kamailio-lsp check [--strict] [--bin <kamailio>] [--modules-path <dir>] <file>...` runs the
-same analyzer (plus the real `kamailio -c --all-errors` when a binary
-is given) for CI pipelines and git hooks. `--modules-path` is the
+same analyzer (plus the real `kamailio -c --all-errors` when `--bin` or
+`KAMAILIO_LSP_BIN` names a binary) for CI pipelines and git hooks. A
+bare name is looked up on PATH; a relative path is read from where
+`check` runs. `--modules-path` is the
 `modulesPath` setting: the checker gets it as `-L`, made absolute from
 where `check` runs, because the checker itself runs in the config's
 directory. Findings print as
@@ -706,7 +769,7 @@ comment-safe: a `}` inside `xlog("}")` closes nothing.
 
 **Shift+Alt+→** (expand selection) grows from the word under the
 cursor to the block statement around it, then each block outside that,
-the route block, and the whole document.
+the route block, and the whole document. It offers at most 50 ranges.
 
 #### Static snippets
 
@@ -781,9 +844,11 @@ clients that can't pass options.
   `inlayHints.defineValues`, `diagnostics.maxProblems`,
   `checkTimeoutMs`) apply **live**: the VS Code client pushes them to
   the running server via `workspace/didChangeConfiguration` and open
-  documents republish immediately. Settings that shape
+  documents republish immediately; a client that pulls diagnostics is
+  asked to pull again. Settings that shape
   initialization (`serverPath`, `kamailioPath`, `kamailioSrc`,
   `kamailioWiki`, `modulesPath`, `cacheDir`, `enable`,
-  `diagnostics.enable`) still restart the server automatically.
+  `diagnostics.enable`) still restart the server automatically; turning
+  `enable` off stops it.
 - Snippet completions and static snippets compose: static snippets
   scaffold blocks, completion snippets fill in calls.
