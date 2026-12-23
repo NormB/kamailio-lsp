@@ -38,8 +38,7 @@ fn the_committed_parser_is_present_and_looks_generated() {
     );
 }
 
-/// Gated on the CLI being available; CI installs it for the grammar
-/// job, so this runs there.
+/// Run with the pinned CLI, the one that generated the committed parser.
 #[test]
 fn the_committed_parser_matches_grammar_js() {
     let dir = grammar_dir();
@@ -64,7 +63,7 @@ fn the_committed_parser_matches_grammar_js() {
         fresh.len(),
         committed.len(),
         "src/parser.c is stale: grammar.js has changed since it was \
-         generated. Run `npx tree-sitter-cli@0.26 generate` in tree-sitter-kamailio and commit the result"
+         generated. Run `$(../scripts/tree-sitter-cli.sh) generate` in tree-sitter-kamailio and commit the result"
     );
     assert!(
         fresh == committed,

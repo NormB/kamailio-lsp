@@ -361,6 +361,16 @@ impl Scratch {
         Scratch(path)
     }
 
+    /// A directory of its own for each call, made empty: for a helper
+    /// that tests running in parallel share.
+    pub fn numbered_dir(name: &str) -> Self {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let scratch = Self::new(&format!("{name}-{call}"));
+        std::fs::create_dir_all(&scratch.0).expect("the scratch directory");
+        scratch
+    }
+
     pub fn path(&self) -> &std::path::Path {
         &self.0
     }
@@ -410,8 +420,21 @@ pub fn check_rundir() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
-/// The tree-sitter CLI the grammar tests run, as `npx` names it.
-pub const TREE_SITTER_CLI: &str = "tree-sitter-cli@0.26";
+/// The pinned tree-sitter CLI, which `scripts/tree-sitter-cli.sh`
+/// downloads once and checks.
+static TREE_SITTER_CLI: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(|| {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/tree-sitter-cli.sh");
+    let out = Command::new(script)
+        .output()
+        .expect("scripts/tree-sitter-cli.sh must run");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+});
 
 /// The file, in the CLI's cache directory, that [`tree_sitter`] locks
 /// for as long as a CLI it started runs.
@@ -426,7 +449,7 @@ fn tree_sitter_cache_home() -> std::path::PathBuf {
     }
 }
 
-/// Runs `npx tree-sitter-cli <args>` in `dir` and gives its output.
+/// Runs `tree-sitter <args>` in `dir` and gives its output.
 /// `cache_home` replaces the CLI's cache directory (`XDG_CACHE_HOME`)
 /// for this call.
 ///
@@ -465,13 +488,10 @@ where
     guard
         .lock()
         .expect("an exclusive lock on the tree-sitter guard file");
-    let mut cli = std::process::Command::new("npx");
-    cli.args(["--yes", TREE_SITTER_CLI])
-        .args(args)
-        .current_dir(dir);
+    let mut cli = Command::new(TREE_SITTER_CLI.as_path());
+    cli.args(args).current_dir(dir);
     if let Some(cache) = cache_home {
         cli.env("XDG_CACHE_HOME", cache);
     }
-    cli.output()
-        .expect("npx must be able to run the tree-sitter CLI")
+    cli.output().expect("the tree-sitter CLI must run")
 }
