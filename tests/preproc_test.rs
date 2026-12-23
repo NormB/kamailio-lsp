@@ -403,3 +403,95 @@ fn a_conditional_in_a_comment_or_string_that_is_always_read_is_text() {
 
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
+
+#[test]
+fn an_ifdef_and_an_ifndef_of_one_symbol_are_exclusive() {
+    // `kamailio -c` 6.1.5 accepts the first text
+    let pair = |first: &str, between: &str, second: &str| {
+        format!(
+            "#!{first}\nroute[X] {{ exit; }}\n#!endif\n{between}#!{second}\nroute[X] {{ drop; }}\n#!endif\nrequest_route {{ route(X); }}\n"
+        )
+    };
+    let none = Vec::<String>::new();
+    assert_eq!(warnings(&pair("ifdef A", "", "ifndef A")), none);
+    assert_eq!(warnings(&pair("ifndef A", "", "ifdef A")), none);
+    // an #!else turns the test round
+    assert_eq!(
+        warnings(
+            "#!ifdef A\n#!else\nroute[X] { exit; }\n#!endif\n#!ifdef A\nroute[X] { drop; }\n#!endif\nrequest_route { route(X); }\n"
+        ),
+        none
+    );
+    // both can be read: another symbol, the same test, or a definition
+    // between the two tests
+    for text in [
+        pair("ifdef A", "", "ifndef B"),
+        pair("ifdef A", "", "ifdef A"),
+        pair("ifndef A", "#!define A\n", "ifdef A"),
+    ] {
+        assert_eq!(warnings(&text).len(), 1, "{text}");
+    }
+}
+
+/// The analyzer's messages for the file `at` of a closure.
+fn warnings_in(files: &[(&str, &str)], at: usize) -> Vec<String> {
+    let files: Vec<(PathBuf, String)> = files
+        .iter()
+        .map(|(p, t)| (PathBuf::from(p), t.to_string()))
+        .collect();
+    let mut own_first = files.clone();
+    let own = own_first.remove(at);
+    own_first.insert(0, own);
+    analyzer_diagnostics_in_closure(&own_first, &files[at].0, &files[at].1)
+        .into_iter()
+        .map(|d| format!("{}: {}", d.line, d.message))
+        .collect()
+}
+
+#[test]
+fn a_route_defined_in_two_files_is_flagged_in_both() {
+    // `kamailio -c` 6.1.5: `duplicate route`
+    let root = "include_file \"inc.cfg\"\nroute[X] { exit; }\nrequest_route { route(X); }\n";
+    let files = [("/t/k.cfg", root), ("/t/inc.cfg", "\nroute[X] { drop; }\n")];
+    assert_eq!(
+        warnings_in(&files, 0),
+        vec!["1: route 'X' is defined more than once, also in /t/inc.cfg"]
+    );
+    assert_eq!(
+        warnings_in(&files, 1),
+        vec!["1: route 'X' is defined more than once, also in /t/k.cfg"]
+    );
+    // the include and the definition in two branches: never both read
+    let root = "#!ifdef A\ninclude_file \"inc.cfg\"\n#!else\nroute[X] { exit; }\n#!endif\nrequest_route { route(X); }\n";
+    let files = [("/t/k.cfg", root), files[1]];
+    assert_eq!(warnings_in(&files, 0), Vec::<String>::new());
+    assert_eq!(warnings_in(&files, 1), Vec::<String>::new());
+    // nor when each is under one test of the symbol; a definition of
+    // that symbol in a file included between them undoes that
+    let root = "#!ifndef A\nroute[X] { exit; }\n#!endif\ninclude_file \"d.cfg\"\n#!ifdef A\ninclude_file \"inc.cfg\"\n#!endif\nrequest_route { route(X); }\n";
+    let without = [("/t/k.cfg", root), files[1], ("/t/d.cfg", "debug=2\n")];
+    assert_eq!(warnings_in(&without, 0), Vec::<String>::new());
+    let with = [without[0], without[1], ("/t/d.cfg", "#!define A\n")];
+    assert_eq!(warnings_in(&with, 0).len(), 1);
+}
+
+#[test]
+fn a_define_names_the_route_a_definition_makes() {
+    // cfg.lex 6.1.5:1492 expands an ID token, so `route[RT]` defines
+    // MAIN_RT: `kamailio -c` calls a `route[MAIN_RT]` beside it a
+    // `duplicate route`.  A quoted name is a STRING and stays as it is.
+    let none = Vec::<String>::new();
+    let text = "#!define RT MAIN_RT\nroute[RT] { exit; }\nrequest_route { route(MAIN_RT); }\n";
+    assert_eq!(warnings(text), none);
+    let text = "#!define RT MAIN_RT\nroute[RT] { exit; }\nroute[MAIN_RT] { exit; }\nrequest_route { route(RT); }\n";
+    assert_eq!(warnings(text).len(), 1, "{:?}", warnings(text));
+    let text = "#!define RT MAIN_RT\nroute[\"RT\"] { exit; }\nroute[MAIN_RT] { exit; }\nrequest_route { route(\"RT\"); }\n";
+    assert_eq!(warnings(text), none);
+    // renaming MAIN_RT has to follow the define, though only a
+    // definition uses it
+    let files = vec![(
+        PathBuf::from("/t/k.cfg"),
+        "#!define RT MAIN_RT\nroute[RT] { exit; }\nrequest_route { route(MAIN_RT); }\n".to_string(),
+    )];
+    assert_eq!(define_alias_occurrences(&files, "MAIN_RT").len(), 1);
+}

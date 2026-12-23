@@ -84,6 +84,15 @@ pub struct Fold {
     pub kind: FoldKind,
 }
 
+/// The most levels an outline entry or a selection range nests.
+///
+/// JSON readers and writers recurse once per level, and so does
+/// dropping the tree, so a text of a few hundred kilobytes that nests
+/// a block per line would overflow the stack.  Common JSON readers
+/// refuse 128 levels, and an outline level costs two.  Configurations
+/// nest fewer than ten blocks.
+pub const MAX_NESTING: usize = 50;
+
 /// A block in byte offsets: its whole extent and its keyword.
 struct Node {
     start: usize,
@@ -97,7 +106,8 @@ struct Node {
 }
 
 /// The route blocks and the blocks inside them, outermost first.
-fn nodes(text: &str, classes: &[Class], lines: &Lines) -> Vec<Node> {
+/// `pairs` are the text's matched braces.
+fn nodes(text: &str, classes: &[Class], lines: &Lines, pairs: &[(usize, usize)]) -> Vec<Node> {
     let b = text.as_bytes();
     let mut out: Vec<Node> = Vec::new();
     let mut route_closes = std::collections::HashSet::new();
@@ -136,7 +146,7 @@ fn nodes(text: &str, classes: &[Class], lines: &Lines) -> Vec<Node> {
     // socket definition's, which is not a route body: those pairs are
     // outside every route and left out)
     let mut inner = Vec::new();
-    for (open, close) in brace_pairs(b, classes) {
+    for &(open, close) in pairs {
         if route_closes.contains(&close) || !out.iter().any(|n| n.start <= open && open < n.end) {
             continue;
         }
@@ -164,27 +174,6 @@ fn nodes(text: &str, classes: &[Class], lines: &Lines) -> Vec<Node> {
     }
     out.extend(inner);
     out.sort_by_key(|n| (n.start, std::cmp::Reverse(n.end)));
-    out
-}
-
-/// Matched `{`/`}` pairs in code, as (open, close) offsets.
-fn brace_pairs(b: &[u8], classes: &[Class]) -> Vec<(usize, usize)> {
-    let mut stack = Vec::new();
-    let mut out = Vec::new();
-    for (i, &c) in b.iter().enumerate() {
-        if classes[i] != Class::Code {
-            continue;
-        }
-        match c {
-            b'{' => stack.push(i),
-            b'}' => {
-                if let Some(open) = stack.pop() {
-                    out.push((open, i));
-                }
-            }
-            _ => {}
-        }
-    }
     out
 }
 
@@ -216,7 +205,8 @@ fn header_before(b: &[u8], classes: &[Class], open: usize) -> (usize, String) {
     (start, text)
 }
 
-fn span(lines: &Lines, r: std::ops::Range<usize>) -> Span {
+/// The [`Span`] of a byte range.
+pub(crate) fn span(lines: &Lines, r: std::ops::Range<usize>) -> Span {
     let (start_line, start_col) = lines.line_col(r.start);
     let (end_line, end_col) = lines.line_col(r.end);
     Span {
@@ -228,11 +218,13 @@ fn span(lines: &Lines, r: std::ops::Range<usize>) -> Span {
 }
 
 /// The outline: statements and route blocks in text order, with the
-/// blocks of a route body nested under it.
+/// blocks of a route body nested under it, [`MAX_NESTING`] deep at
+/// most.
 pub fn outline(text: &str) -> Vec<Sym> {
     let classes = analyze::classify(text);
     let lines = Lines::new(text);
-    let nodes = nodes(text, &classes, &lines);
+    let pairs = analyze::match_braces(text, &classes).pairs;
+    let nodes = nodes(text, &classes, &lines, &pairs);
 
     let mut top: Vec<(usize, Sym)> = Vec::new();
     for s in analyze::loadmodule_statements(text) {
@@ -282,9 +274,8 @@ pub fn outline(text: &str) -> Vec<Sym> {
     }
     // a parameter is a statement at brace depth zero: inside a route
     // body or a `socket = { ... }` block, `name = value` is not one
-    let pairs = brace_pairs(text.as_bytes(), &classes);
     let in_a_block = |at: usize| pairs.iter().any(|(o, c)| *o < at && at < *c);
-    for (name, r, stmt) in assignments(text, &classes) {
+    for (name, r, stmt) in assignments(text, &classes, &pairs) {
         if in_a_block(r.start) {
             continue;
         }
@@ -302,7 +293,8 @@ pub fn outline(text: &str) -> Vec<Sym> {
     }
 
     // blocks, outermost first: each goes under the innermost block
-    // already placed that contains it
+    // already placed that contains it.  A route is in no other: two
+    // branches of a conditional can open one each and share the end.
     let mut stack: Vec<(usize, Sym)> = Vec::new();
     let finish = |stack: &mut Vec<(usize, Sym)>, top: &mut Vec<(usize, Sym)>| {
         let (_, sym) = stack
@@ -314,8 +306,14 @@ pub fn outline(text: &str) -> Vec<Sym> {
         }
     };
     for n in &nodes {
-        while stack.last().is_some_and(|(end, _)| n.start >= *end) {
+        while stack
+            .last()
+            .is_some_and(|(end, _)| n.route || n.start >= *end)
+        {
             finish(&mut stack, &mut top);
+        }
+        if stack.len() == MAX_NESTING {
+            continue;
         }
         stack.push((
             n.end,
@@ -351,6 +349,7 @@ fn offset_of(lines: &Lines, s: Span) -> usize {
 fn assignments(
     text: &str,
     classes: &[Class],
+    pairs: &[(usize, usize)],
 ) -> Vec<(String, std::ops::Range<usize>, std::ops::Range<usize>)> {
     let b = text.as_bytes();
     let mut out = Vec::new();
@@ -386,9 +385,9 @@ fn assignments(
         let v = (k + 1..stmt_end).find(|&i| !b[i].is_ascii_whitespace());
         if let Some(v) = v
             && b[v] == b'{'
-            && let Some((_, close)) = brace_pairs(b, classes).into_iter().find(|(o, _)| *o == v)
+            && let Ok(i) = pairs.binary_search_by_key(&v, |p| p.0)
         {
-            stmt_end = close + 1;
+            stmt_end = pairs[i].1 + 1;
         }
         while stmt_end > s && b[stmt_end - 1].is_ascii_whitespace() {
             stmt_end -= 1;
@@ -410,8 +409,9 @@ pub fn folds(text: &str) -> Vec<Fold> {
     let classes = analyze::classify(text);
     let lines = Lines::new(text);
     let b = text.as_bytes();
+    let pairs = analyze::match_braces(text, &classes).pairs;
     let mut out = Vec::new();
-    for n in nodes(text, &classes, &lines) {
+    for n in nodes(text, &classes, &lines, &pairs) {
         let (start_line, _) = lines.line_col(n.start);
         let (close_line, _) = lines.line_col(n.close);
         let mut end_line = close_line;
@@ -444,7 +444,7 @@ pub fn folds(text: &str) -> Vec<Fold> {
             )
         })
         .collect();
-    for (open, close) in brace_pairs(b, &classes) {
+    for (open, close) in pairs {
         if routes.iter().any(|(s, e)| *s <= open && open < *e) {
             continue;
         }
@@ -542,7 +542,8 @@ pub fn folds(text: &str) -> Vec<Fold> {
 
 /// The ranges a selection grows through from byte offset `at`,
 /// innermost first: the word under it, each enclosing block statement,
-/// the route block, the whole document.
+/// the route block, the whole document.  At most [`MAX_NESTING`]: past
+/// that the outer blocks are left out.
 pub fn selection_chain(text: &str, at: usize) -> Vec<Span> {
     let classes = analyze::classify(text);
     let lines = Lines::new(text);
@@ -560,13 +561,15 @@ pub fn selection_chain(text: &str, at: usize) -> Vec<Span> {
     if e > s {
         ranges.push(s..e);
     }
-    let mut around: Vec<std::ops::Range<usize>> = nodes(text, &classes, &lines)
+    let pairs = analyze::match_braces(text, &classes).pairs;
+    let mut around: Vec<std::ops::Range<usize>> = nodes(text, &classes, &lines, &pairs)
         .into_iter()
         .filter(|n| n.start <= at && at < n.end)
         .map(|n| n.start..n.end)
         .collect();
     around.sort_by_key(|r| r.end - r.start);
     ranges.extend(around);
+    ranges.truncate(MAX_NESTING - 1);
     ranges.push(0..b.len());
     ranges.dedup();
     ranges.into_iter().map(|r| span(&lines, r)).collect()

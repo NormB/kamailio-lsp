@@ -259,3 +259,49 @@ fn a_changed_documentation_tree_is_reharvested() {
     assert!(found, "the rebuilt tree was never re-read");
     let _ = child.kill();
 }
+
+/// A deleted include leaves the closure, so the closure read after the
+/// deletion cannot say which open document lost it.
+#[test]
+fn deleting_an_include_republishes_the_file_that_names_it() {
+    let (base, _child, rx, mut stdin, _) = boot("delete");
+    std::fs::create_dir_all(base.join("inc")).expect("the test can create its directory");
+    std::fs::write(base.join("inc/a.cfg"), "include_file \"inc/b.cfg\"\n")
+        .expect("the test can write its file");
+    let deep = base.join("inc/b.cfg");
+    std::fs::write(&deep, "route[HELPER] {\n    exit;\n}\n").expect("the test can write its file");
+    let main =
+        "include_file \"inc/a.cfg\"\nrequest_route {\n    route(HELPER);\n    route(GHOST);\n}\n";
+    let uri = format!("file://{}", base.join("main.cfg").display());
+    std::fs::write(base.join("main.cfg"), main).expect("the test can write its file");
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":uri,"languageId":"kamailio-cfg","version":1,"text":main}}}),
+    );
+    // the closure is whole when the document is first analysed
+    let first = common::wait_for(
+        &rx,
+        |v| {
+            v["method"] == "textDocument/publishDiagnostics"
+                && v["params"]["diagnostics"].to_string().contains("GHOST")
+        },
+        "the first publish",
+    );
+    assert!(!first.to_string().contains("HELPER"), "{first}");
+    std::fs::remove_file(&deep).expect("the test can remove its file");
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{
+            "changes":[{"uri": format!("file://{}", deep.display()), "type": 3}]}}),
+    );
+    let d = common::wait_for(
+        &rx,
+        |v| {
+            v["method"] == "textDocument/publishDiagnostics"
+                && v["params"]["diagnostics"].to_string().contains("HELPER")
+        },
+        "the warning the deletion causes",
+    );
+    assert_eq!(d["params"]["uri"], uri);
+}

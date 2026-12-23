@@ -2215,3 +2215,39 @@ fn every_setting_behaves_the_same_for_a_fragment() {
     );
     let _ = child.kill();
 }
+
+/// An edit in an open fragment changes what its open root means, and a
+/// client that is pushed to never asks again on its own.
+#[test]
+fn an_edit_in_a_fragment_republishes_the_open_root() {
+    let (base, root_uri, frag_uri) = setup("sibling");
+    let (_child, rx, mut stdin) = start(&base, "");
+    let root =
+        "#!KAMAILIO\ninclude_file \"inc/routes.cfg\"\nrequest_route {\n    route(LATE);\n}\n";
+    did_open(&mut stdin, &root_uri, root);
+    let published = |what: &str, wanted: bool| {
+        common::wait_for(
+            &rx,
+            |v| {
+                v["method"] == "textDocument/publishDiagnostics"
+                    && v["params"]["uri"] == root_uri
+                    && v["params"]["diagnostics"].to_string().contains("LATE") == wanted
+            },
+            what,
+        );
+    };
+    published("the root's warning", true);
+    did_open(&mut stdin, &frag_uri, FRAG_TEXT);
+    for (version, text, wanted) in [
+        (2, "route[LATE] {\n    exit;\n}\n", false),
+        (3, "route[OTHER] {\n    exit;\n}\n", true),
+    ] {
+        common::write_msg(
+            &mut stdin,
+            &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+                "textDocument":{"uri":frag_uri,"version":version},
+                "contentChanges":[{"text":text}]}}),
+        );
+        published("the root, after the fragment changed", wanted);
+    }
+}

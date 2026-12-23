@@ -137,7 +137,7 @@ fn hovering_avp_and_var_answers_with_documentation() {
     let core = &kamailio_lsp::catalog::builtin_core().core;
     let body = "request_route {\n    $var(a) = 1;\n    $avp(b) = $var(a);\n}\n";
     for (word, line, col) in [("$var", 1u32, 4u32), ("$avp", 2, 4)] {
-        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, body, word, line, col)
+        let got = kamailio_lsp::logic::hover_markdown_at(&[], core, &[], body, word, line, col)
             .unwrap_or_else(|| panic!("{word} must hover"));
         assert!(
             got.len() > word.len() + 40,

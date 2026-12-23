@@ -3,6 +3,17 @@ mod common;
 use kamailio_lsp::catalog::{Item, ModuleDoc};
 use kamailio_lsp::logic::{CompKind, completions, definition_of, hover_markdown};
 
+/// The modules a one-file configuration loads.
+fn loads(doc: &str) -> Vec<String> {
+    kamailio_lsp::logic::loaded_modules_multi(&[(std::path::PathBuf::new(), doc.to_string())])
+}
+
+/// [`definition_of`] in a one-file configuration.
+fn definition_in(doc: &str, line: u32, col: u32) -> Option<kamailio_lsp::analyze::Located> {
+    let files = [(std::path::PathBuf::new(), doc.to_string())];
+    definition_of(&files, line, col).map(|(_, at)| at)
+}
+
 fn catalog() -> Vec<ModuleDoc> {
     vec![
         ModuleDoc {
@@ -112,12 +123,12 @@ fn hover_finds_function_param_and_module() {
 #[test]
 fn definition_resolves_route_reference() {
     // cursor on "RELAY" inside route(RELAY) on line 6
-    let d = definition_of(DOC, 6, 11).expect("definition");
+    let d = definition_in(DOC, 6, 11).expect("definition");
     assert_eq!(d.line, 2); // route[RELAY] { on line 2
     // cursor elsewhere → none
-    assert!(definition_of(DOC, 0, 0).is_none());
+    assert!(definition_in(DOC, 0, 0).is_none());
     // out of range must not panic
-    assert!(definition_of(DOC, 999, 999).is_none());
+    assert!(definition_in(DOC, 999, 999).is_none());
 }
 
 #[test]
@@ -125,7 +136,7 @@ fn adversarial_docs_do_not_panic() {
     for text in ["", "\0", "route(", "modparam(\"x", "#!define \\"] {
         let _ = completions(&catalog(), text, text);
         let _ = hover_markdown(&catalog(), text, "x");
-        let _ = definition_of(text, 0, 0);
+        let _ = definition_in(text, 0, 0);
     }
 }
 
@@ -205,14 +216,15 @@ fn dollar_prefix_offers_pseudo_variables_only() {
 #[test]
 fn hover_covers_core_items() {
     use kamailio_lsp::logic::hover_markdown_with_core;
-    let h = hover_markdown_with_core(&catalog(), &core(), DOC, "force_rport").unwrap();
+    let h = hover_markdown_with_core(&catalog(), &core(), &loads(DOC), "force_rport").unwrap();
     assert!(h.contains("force_rport()"));
-    let h = hover_markdown_with_core(&catalog(), &core(), DOC, "ru").unwrap();
+    let h = hover_markdown_with_core(&catalog(), &core(), &loads(DOC), "ru").unwrap();
     assert!(h.contains("Request URI"));
-    let h = hover_markdown_with_core(&catalog(), &core(), DOC, "advertised_address").unwrap();
+    let h =
+        hover_markdown_with_core(&catalog(), &core(), &loads(DOC), "advertised_address").unwrap();
     assert!(h.contains("Via"));
     // module symbols still win where they exist
-    let h = hover_markdown_with_core(&catalog(), &core(), DOC, "t_relay").unwrap();
+    let h = hover_markdown_with_core(&catalog(), &core(), &loads(DOC), "t_relay").unwrap();
     assert!(h.contains("module tm"));
 }
 
@@ -267,7 +279,7 @@ fn route_occurrences_cover_defs_and_refs() {
 fn definition_resolves_dotted_route_names() {
     let doc = "request_route {\n    route(to.b);\n}\nroute[to.b] {\n    exit;\n}\n";
     // cursor on the dot: word_at-based matching used to split here
-    let d = definition_of(doc, 1, 12).expect("definition of dotted name");
+    let d = definition_in(doc, 1, 12).expect("definition of dotted name");
     assert_eq!(d.name, "to.b");
     assert_eq!(d.line, 3);
 }
@@ -318,11 +330,11 @@ fn signature_at_reads_single_quoted_strings_as_the_lexer_does() {
     // no escapes, so a backslash inside it is just a character
     let core = kamailio_lsp::catalog::CoreDocs::default();
     let doc = "loadmodule \"tm.so\"\nrequest_route {\n}\n";
-    let s = signature_at(&sig_catalog(), &core, doc, "    t_relay('a,b', ").expect("sig");
+    let s = signature_at(&sig_catalog(), &core, &loads(doc), "    t_relay('a,b', ").expect("sig");
     assert_eq!(s.2, 1, "the comma inside '' is not a separator");
-    let s = signature_at(&sig_catalog(), &core, doc, r"    t_relay('\', ").expect("sig");
+    let s = signature_at(&sig_catalog(), &core, &loads(doc), r"    t_relay('\', ").expect("sig");
     assert_eq!(s.2, 1, "'\\' is a closed string holding a backslash");
-    let s = signature_at(&sig_catalog(), &core, doc, "    t_relay('\"', ").expect("sig");
+    let s = signature_at(&sig_catalog(), &core, &loads(doc), "    t_relay('\"', ").expect("sig");
     assert_eq!(s.2, 1);
     // signature help and the enumerated offers walk the line the same way
     let site = kamailio_lsp::logic::call_site("    xlog('a,b', 'x").expect("in a call");
@@ -353,11 +365,12 @@ fn signature_at_finds_active_parameter() {
     let core = kamailio_lsp::catalog::CoreDocs::default();
     let doc = "loadmodule \"tm.so\"\nrequest_route {\n}\n";
     // first argument
-    let s = signature_at(&sig_catalog(), &core, doc, "    t_relay(").expect("sig");
+    let s = signature_at(&sig_catalog(), &core, &loads(doc), "    t_relay(").expect("sig");
     assert_eq!(s.0, "t_relay([host, port])");
     assert_eq!(s.2, 0);
     // second argument (comma inside a string must not count)
-    let s = signature_at(&sig_catalog(), &core, doc, r#"    t_relay("a,b", "#).expect("sig");
+    let s =
+        signature_at(&sig_catalog(), &core, &loads(doc), r#"    t_relay("a,b", "#).expect("sig");
     assert_eq!(s.2, 1);
     // nested call: innermost unclosed wins
     let core_with_fn = kamailio_lsp::catalog::CoreDocs {
@@ -370,23 +383,29 @@ fn signature_at_finds_active_parameter() {
         }],
         ..Default::default()
     };
-    let s = signature_at(&sig_catalog(), &core_with_fn, doc, "    t_relay(xlog(").expect("sig");
+    let s = signature_at(
+        &sig_catalog(),
+        &core_with_fn,
+        &loads(doc),
+        "    t_relay(xlog(",
+    )
+    .expect("sig");
     assert_eq!(s.0, "xlog([level], format)");
     // a CLOSED nested call pops back to the outer one
     let s = signature_at(
         &sig_catalog(),
         &core_with_fn,
-        doc,
+        &loads(doc),
         "    t_relay(xlog(\"x\"), ",
     )
     .expect("sig");
     assert_eq!(s.0, "t_relay([host, port])");
     assert_eq!(s.2, 1);
     // unknown function → none
-    assert!(signature_at(&sig_catalog(), &core, doc, "    nope(").is_none());
+    assert!(signature_at(&sig_catalog(), &core, &loads(doc), "    nope(").is_none());
     // adversarial: never panic
     for p in ["", "(", ")))((", "\"", "t_relay(\"\\", "#t_relay(", "\0("] {
-        let _ = signature_at(&sig_catalog(), &core, doc, p);
+        let _ = signature_at(&sig_catalog(), &core, &loads(doc), p);
     }
 }
 
@@ -849,19 +868,23 @@ fn symbol_namespaces_separate_calls_from_other_kind_defs() {
     assert_eq!(occ[0].0.line, 1);
     // definition_of from the call resolves to route[X], never the
     // failure_route
-    let d = definition_of(doc, 3, 10).expect("definition");
+    let d = definition_in(doc, 3, 10).expect("definition");
     assert_eq!(d.line, 0);
 }
 
 #[test]
 fn split_params_is_depth_and_quote_aware() {
     use kamailio_lsp::logic::split_params;
-    // real kamailio signature: the optional pair is ONE parameter
-    assert_eq!(split_params("t_relay([host, port])"), vec!["[host, port]"]);
-    // nested calls, quoted commas, bracket groups
+    // brackets mark what is optional, wherever the comma stands
+    assert_eq!(split_params("t_relay([host, port])"), vec!["host", "port"]);
+    for sig in ["f(a [, b [, c]])", "f([[a,] b,] c)", "f(a, [b], [c])"] {
+        assert_eq!(split_params(sig), vec!["a", "b", "c"], "{sig}");
+    }
+    assert_eq!(split_params("f(a[=x], b)"), vec!["a[=x]", "b"]);
+    // nested calls and quoted commas
     assert_eq!(
         split_params("f(a, g(b, c), \"x,y\", [d, e])"),
-        vec!["a", "g(b, c)", "\"x,y\"", "[d, e]"]
+        vec!["a", "g(b, c)", "\"x,y\"", "d", "e"]
     );
     // single-quoted strings hide commas too
     assert_eq!(split_params("f('a,b', c)"), vec!["'a,b'", "c"]);
@@ -1812,4 +1835,91 @@ fn code_completion_offers_nothing_inside_an_include_path() {
         !completions(&[], "", "    ").is_empty(),
         "keywords are offered in code"
     );
+}
+
+/// The labels drawn on the arguments of `call`, against the built-in
+/// catalogue with `module` loaded.
+fn hint_labels(module: &str, call: &str) -> Vec<String> {
+    let doc = format!("loadmodule \"{module}.so\"\nrequest_route {{\n    {call};\n}}\n");
+    kamailio_lsp::logic::parameter_hints(
+        &kamailio_lsp::catalog::builtin_modules().modules,
+        &kamailio_lsp::catalog::builtin_core().core,
+        &loads(&doc),
+        &doc,
+    )
+    .into_iter()
+    .map(|h| h.label)
+    .collect()
+}
+
+#[test]
+fn an_optional_parameter_is_named_where_it_stands() {
+    for (module, call, want) in [
+        ("registrar", "lookup(\"location\")", vec!["domain:"]),
+        (
+            "registrar",
+            "save(\"location\", \"0x04\")",
+            vec!["domain:", "flags:"],
+        ),
+        ("speeddial", "sd_lookup(\"speed_dial\")", vec!["table:"]),
+        (
+            "alias_db",
+            "alias_db_lookup(\"dbaliases\")",
+            vec!["table_name:"],
+        ),
+        (
+            "sanity",
+            "sanity_check(\"17895\", \"7\")",
+            vec!["msg_checks:", "uri_checks:"],
+        ),
+        ("rtpproxy", "rtpproxy_manage(\"co\")", vec!["flags:"]),
+        (
+            "xlog",
+            "xlog(\"L_INFO\", \"text\")",
+            vec!["level:", "format:"],
+        ),
+        ("xlog", "xlog(\"text\")", vec!["format:"]),
+    ] {
+        assert_eq!(hint_labels(module, call), want, "{call}");
+    }
+}
+
+#[test]
+fn a_loadmodule_is_inserted_outside_every_conditional() {
+    let cat = sig_catalog(); // tm exports t_relay
+    let line_of = |doc: &str| {
+        let at = doc
+            .lines()
+            .position(|l| l.contains("t_relay"))
+            .expect("the text calls t_relay") as u32;
+        let fixes = quick_fixes(&cat, doc, "unknown command, missing loadmodule?", at, 12);
+        assert_eq!(fixes.len(), 1, "{doc}");
+        (fixes[0].line, fixes[0].insert.clone())
+    };
+    let tm = "loadmodule \"tm.so\"\n".to_string();
+    // after the last load every run reads
+    let doc = "loadmodule \"sl.so\"\n#!ifdef WITH_DEBUG\nloadmodule \"debugger.so\"\n#!endif\nrequest_route {\n    t_relay();\n}\n";
+    assert_eq!(line_of(doc), (1, tm.clone()));
+    // every load sits in a conditional: after the outermost #!endif
+    let doc = "#!ifdef A\n#!ifdef B\nloadmodule \"sl.so\"\n#!endif\n#!endif\nrequest_route {\n    t_relay();\n}\n";
+    assert_eq!(line_of(doc), (5, tm));
+    // a load written over two lines is not cut in half, and the new
+    // line ends as the document's lines do
+    let doc = "loadmodule(\r\n  \"sl.so\")\r\nrequest_route {\r\n    t_relay();\r\n}\r\n";
+    assert_eq!(line_of(doc), (2, "loadmodule \"tm.so\"\r\n".to_string()));
+}
+
+#[test]
+fn a_string_with_no_completions_of_its_own_offers_nothing() {
+    for prefix in [
+        "    append_hf(\"",
+        "    append_hf('X-A: ",
+        "    xlog(\"L_INFO\", \"te",
+        "modparam(\"tm\", \"fr_timer\", \"",
+    ] {
+        let got = completions(&catalog(), DOC, prefix);
+        assert!(got.is_empty(), "{prefix}: {} items", got.len());
+    }
+    // closed again, and code completes
+    assert!(!completions(&catalog(), DOC, "    append_hf(\"a\", ").is_empty());
 }

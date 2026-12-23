@@ -1,7 +1,8 @@
 //! Editor-feature logic, pure and testable.
 
-use crate::analyze::{self, Located};
+use crate::analyze::{self, Class, Lines, Located};
 use crate::catalog::{self, ModuleDoc};
+use crate::outline::{self, Span};
 
 /// What a completion item is, mapped to an LSP `CompletionItemKind`.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,22 +187,24 @@ fn route_call_context(line_prefix: &str) -> bool {
 /// starts with `line_prefix`: modparam values/modules, loadmodule
 /// targets, or (in code) loaded modules' functions, routes, keywords.
 pub fn completions(catalog: &[ModuleDoc], doc: &str, line_prefix: &str) -> Vec<Comp> {
-    let files = [(std::path::PathBuf::new(), doc.to_string())];
-    complete_files(
+    completions_with_core(
         catalog,
         &crate::catalog::CoreDocs::default(),
-        &files,
+        doc,
         line_prefix,
     )
 }
 
-/// The completion engine over an include closure (`files`: the
-/// current document first, included files after).
-fn complete_files(
+/// [`completions_with_core`] over an include closure (`files`: the
+/// current document first, included files after).  `in_string` says
+/// whether the document has a string open at the cursor, which its line
+/// alone cannot: only what a string there can hold is offered then.
+pub fn completions_with_core_files(
     catalog: &[ModuleDoc],
     core: &crate::catalog::CoreDocs,
     files: &[(std::path::PathBuf, String)],
     line_prefix: &str,
+    in_string: bool,
 ) -> Vec<Comp> {
     // inside an include path only paths complete, and those need the
     // file system: see [`include_path_completions`]
@@ -223,7 +226,7 @@ fn complete_files(
     }
     // modparam second argument → params of the named module
     // the tail of a `listen =` line takes three bare modifiers
-    if opens_a_listen_statement(line_prefix) && !core.listen_modifiers.is_empty() {
+    if !in_string && opens_a_listen_statement(line_prefix) && !core.listen_modifiers.is_empty() {
         return core
             .listen_modifiers
             .iter()
@@ -297,6 +300,10 @@ fn complete_files(
     if route_call_context(line_prefix) {
         return route_names().map(route_comp).collect();
     }
+    // the text of any other string is the author's
+    if in_string {
+        return Vec::new();
+    }
 
     // plain code: functions of LOADED modules (anywhere in the
     // closure) + route names + keywords + core items
@@ -364,14 +371,12 @@ fn complete_files(
     dedup_completions(out)
 }
 
-/// [`completions_with_core`] over an include closure.
-pub fn completions_with_core_files(
-    catalog: &[ModuleDoc],
-    core: &crate::catalog::CoreDocs,
-    files: &[(std::path::PathBuf, String)],
-    line_prefix: &str,
-) -> Vec<Comp> {
-    complete_files(catalog, core, files, line_prefix)
+/// The line ending `doc` is written with, by its first line.
+fn line_ending(doc: &str) -> &'static str {
+    match doc.find('\n') {
+        Some(i) if doc[..i].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
 }
 
 /// What extracting a selection into its own route would do.
@@ -387,7 +392,8 @@ pub struct ExtractPlan {
     pub call_line: String,
     /// 0-based line the new block is inserted before.
     pub insert_line: u32,
-    /// The new `route[NAME] { ... }` block, newline-terminated.
+    /// The new `route[NAME] { ... }` block, with the document's line
+    /// endings.
     pub block: String,
 }
 
@@ -399,17 +405,25 @@ pub struct ExtractPlan {
 ///
 /// * outside a route block, or covering the block's own braces —
 ///   there is no body to lift, or lifting it would unbalance the file;
-/// * unbalanced code braces inside the selection — the same;
+/// * unbalanced code braces or conditionals inside the selection —
+///   the same;
+/// * an end inside a string, a comment or a continued directive;
+/// * part of a statement: what precedes the selection does not end one
+///   (it is then the body of a braceless `if`, `else` or `while`), the
+///   selection does not end one, or an `else` parts from its `if`;
+/// * a `break`, `case` or `default` whose `while` or `switch` is
+///   outside the selection.  The call absorbs a `break` (action.c
+///   6.1.5:714), so the loop would go on;
 /// * a `return` in the selection.  `return` leaves the route it is
 ///   written in; moved into a new route it returns to the CALLER, so
 ///   the statements after the extracted call would start running when
 ///   they did not before.  That is a behaviour change no editor should
 ///   make silently.
 pub fn extract_route(doc: &str, start_line: u32, end_line: u32) -> Option<ExtractPlan> {
-    let lines: Vec<&str> = doc.lines().collect();
-    if start_line > end_line || end_line as usize >= lines.len() {
+    if start_line > end_line || end_line as usize >= doc.lines().count() {
         return None;
     }
+    let lines = Lines::new(doc);
     let blocks = analyze::route_blocks(doc);
     let enclosing = enclosing_block(&blocks, start_line)?;
     // the selection must sit strictly inside the block's braces
@@ -424,47 +438,15 @@ pub fn extract_route(doc: &str, start_line: u32, end_line: u32) -> Option<Extrac
         return None;
     }
 
-    let selected: Vec<&str> = lines[start_line as usize..=end_line as usize].to_vec();
-    if selected.iter().all(|l| l.trim().is_empty()) {
+    let start = lines.offset(start_line, 0);
+    let end = lines.offset(end_line + 1, 0);
+    let class = analyze::classify(doc);
+    if !can_stand_alone(doc, &class, start..end) {
         return None;
     }
-
-    // brace balance and `return`, judged in code position only
-    let class = crate::analyze::classify(doc);
-    let mut off = doc
-        .lines()
-        .take(start_line as usize)
-        .map(|l| l.len() + 1)
-        .sum::<usize>();
-    let mut depth = 0i32;
-    for line in &selected {
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let code = class.get(off + i) == Some(&crate::analyze::Class::Code);
-            if code {
-                match bytes[i] {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    _ => {}
-                }
-                if depth < 0 {
-                    return None;
-                }
-                if bytes[i..].starts_with(b"return")
-                    && (i == 0 || !crate::analyze::is_word_byte(bytes[i - 1]))
-                    && bytes
-                        .get(i + 6)
-                        .is_none_or(|c| !crate::analyze::is_word_byte(*c))
-                {
-                    return None;
-                }
-            }
-            i += 1;
-        }
-        off += line.len() + 1;
-    }
-    if depth != 0 {
+    // the block goes in where the enclosing one ends, which has to be
+    // read whenever the call is
+    if !analyze::Conditions::new(doc).implied(enclosing.end_line, start_line) {
         return None;
     }
 
@@ -477,14 +459,17 @@ pub fn extract_route(doc: &str, start_line: u32, end_line: u32) -> Option<Extrac
         n += 1;
     }
 
-    let first = selected[0];
+    let selected = &doc[start..end];
+    let first = selected.lines().next().unwrap_or("");
     let indent = &first[..first.len() - first.trim_start().len()];
-    let mut block = format!("route[{name}] {{\n");
-    for line in &selected {
-        block.push_str(line);
-        block.push('\n');
-    }
-    block.push_str("}\n");
+    let eol = line_ending(doc);
+    // the enclosing block can end the text without a newline
+    let lead = if lines.offset(enclosing.end_line + 1, 0) == doc.len() && !doc.ends_with('\n') {
+        eol
+    } else {
+        ""
+    };
+    let block = format!("{lead}route[{name}] {{{eol}{selected}}}{eol}");
 
     Some(ExtractPlan {
         call_line: format!("{indent}route({name});"),
@@ -496,19 +481,135 @@ pub fn extract_route(doc: &str, start_line: u32, end_line: u32) -> Option<Extrac
     })
 }
 
-/// The lines carrying a `loadmodule` that an earlier line already
-/// loaded — every occurrence after the first, per module.
+/// Are the lines `range` of `doc` whole statements that mean the same
+/// in a route of their own?  See [`extract_route`].
+fn can_stand_alone(doc: &str, class: &[Class], range: std::ops::Range<usize>) -> bool {
+    let b = doc.as_bytes();
+    // a newline that is not code is inside what it does not end
+    let cut = |at: usize| at.checked_sub(1).is_some_and(|i| class[i] != Class::Code);
+    if cut(range.start) || cut(range.end) {
+        return false;
+    }
+    let token = |i: &usize| class[*i] == Class::Code && !b[*i].is_ascii_whitespace();
+    let before = (0..range.start).rev().find(&token);
+    if !before.is_some_and(|i| matches!(b[i], b';' | b'{' | b'}' | b':')) {
+        return false;
+    }
+    let last = range.clone().rev().find(&token);
+    if !last.is_some_and(|i| matches!(b[i], b';' | b'}')) {
+        return false;
+    }
+    let is_else = |i: usize| {
+        b[i..].starts_with(b"else") && b.get(i + 4).is_none_or(|c| !analyze::is_word_byte(*c))
+    };
+    let next = (range.end..b.len()).find(&token);
+    if next.is_some_and(is_else) || range.clone().find(&token).is_some_and(is_else) {
+        return false;
+    }
+
+    let mut open = 0usize;
+    for (_, at, keyword) in analyze::conditionals(doc, class) {
+        if !range.contains(&at) {
+            continue;
+        }
+        match keyword {
+            "else" if open == 0 => return false,
+            "else" => {}
+            "endif" if open == 0 => return false,
+            "endif" => open -= 1,
+            _ => open += 1,
+        }
+    }
+    if open != 0 {
+        return false;
+    }
+
+    // per open brace, whether a `while` or `switch` opened it; `body`
+    // is set from that keyword to the brace, or to the end of the one
+    // statement a braceless `while` repeats
+    let mut braces: Vec<bool> = Vec::new();
+    let mut body = false;
+    let mut i = range.start;
+    while i < range.end {
+        if class[i] != Class::Code {
+            i += 1;
+            continue;
+        }
+        match b[i] {
+            b'{' => braces.push(std::mem::take(&mut body)),
+            b'}' => {
+                body = false;
+                if braces.pop().is_none() {
+                    return false;
+                }
+            }
+            b';' => body = false,
+            c if analyze::is_word_byte(c) => {
+                let word = i;
+                while i < range.end && analyze::is_word_byte(b[i]) {
+                    i += 1;
+                }
+                // `$break` is a variable
+                if word > 0 && b[word - 1] == b'$' {
+                    continue;
+                }
+                match &doc[word..i] {
+                    "return" => return false,
+                    "while" | "switch" => body = true,
+                    "break" | "case" | "default" if !body && !braces.contains(&true) => {
+                        return false;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    braces.is_empty()
+}
+
+/// The `loadmodule` statements that load a module again: every one
+/// after a first that is read whenever it is.
 ///
 /// Loading a module twice is not a harmless tidy-up issue: the real
-/// parser rejects the second load outright, so these lines are an
-/// error the document can be repaired of.
-pub fn duplicate_loadmodules(doc: &str) -> Vec<u32> {
-    let mut seen = std::collections::HashSet::new();
-    analyze::loaded_modules(doc)
-        .into_iter()
-        .filter(|m| !seen.insert(m.name.clone()))
-        .map(|m| m.line)
-        .collect()
+/// parser rejects the second load outright, so these are an error the
+/// document can be repaired of.  Loads in different branches of a
+/// conditional, or under tests of different symbols, can each be the
+/// only one read.
+///
+/// Each span is what to delete: the statement with the `;` that ends
+/// it, and its whole lines when nothing else is on them.
+pub fn duplicate_loadmodules(doc: &str) -> Vec<Span> {
+    let b = doc.as_bytes();
+    let lines = Lines::new(doc);
+    let conditions = analyze::Conditions::new(doc);
+    let mut kept: std::collections::HashMap<String, Vec<u32>> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for s in analyze::loadmodule_statements(doc) {
+        let line = s.module.line;
+        let earlier = kept.entry(s.module.name).or_default();
+        if !earlier.iter().any(|&e| conditions.implied(e, line)) {
+            earlier.push(line);
+            continue;
+        }
+        let blank = |c: &u8| matches!(c, b' ' | b'\t' | b'\r');
+        let after = |at: usize| at + b[at..].iter().take_while(|c| blank(c)).count();
+        let (mut start, mut end) = (s.start, s.end);
+        if b.get(after(end)) == Some(&b';') {
+            end = after(end) + 1;
+        }
+        let rest = after(end);
+        if b.get(rest).is_none_or(|&c| c == b'\n') {
+            start -= b[..start].iter().rev().take_while(|c| blank(c)).count();
+            if start == 0 || b[start - 1] == b'\n' {
+                end = (rest + 1).min(b.len());
+            }
+        }
+        out.push(outline::span(&lines, start..end));
+    }
+    out
 }
 
 /// One inlay hint: a label the editor draws at a position, without
@@ -578,23 +679,32 @@ fn signature_of(
 /// A call with more arguments than the signature documents is hinted
 /// as far as the signature goes and no further — guessing past the
 /// end would be inventing names.
+///
+/// `loaded` names the modules the configuration loads, in any of its
+/// files.  A call with fewer arguments than the signature has
+/// parameters leaves out the most deeply bracketed ones first:
+/// `xlog([[facility,] level,] format)` with two arguments has a level
+/// and a format.
 pub fn parameter_hints(
     catalog: &[ModuleDoc],
     core: &crate::catalog::CoreDocs,
+    loaded: &[String],
     doc: &str,
 ) -> Vec<Hint> {
     let mut out = Vec::new();
-    // once per document, not once per call
-    let loaded = loaded_names(doc);
     for call in analyze::calls(doc) {
         if call.args.is_empty() {
             continue;
         }
-        let Some(sig) = signature_of(catalog, core, &loaded, &call.name) else {
+        let Some(sig) = signature_of(catalog, core, loaded, &call.name) else {
             continue;
         };
-        let params = split_params(&sig);
-        for (param, (line, col)) in params.iter().zip(call.args.iter()) {
+        let mut params: Vec<(usize, (&str, i32))> =
+            bracketed_params(&sig).into_iter().enumerate().collect();
+        params.sort_by_key(|(i, (_, depth))| (*depth, *i));
+        params.truncate(call.args.len());
+        params.sort_by_key(|(i, _)| *i);
+        for ((_, (param, _)), (line, col)) in params.iter().zip(call.args.iter()) {
             if let Some(name) = hint_name(param) {
                 out.push(Hint {
                     line: *line,
@@ -650,7 +760,12 @@ pub fn define_hover(files: &[(std::path::PathBuf, String)], word: &str) -> Optio
         .iter()
         .flat_map(|(_, t)| analyze::defines(t))
         .find(|d| d.name == word)?;
-    Some(if d.value.is_empty() {
+    Some(if d.directive.contains("defenv") {
+        format!(
+            "**{}** — `#!{}`, with a value from the environment",
+            d.name, d.directive
+        )
+    } else if d.value.is_empty() {
         format!("**{}** — `#!{}` with no value", d.name, d.directive)
     } else {
         format!(
@@ -731,25 +846,35 @@ fn in_span(l: &Located, name: &str, line: u32, col: u32) -> bool {
     l.line == line && col >= l.col && col < l.col + name.len() as u32
 }
 
-/// Go-to-definition: a route name under the cursor resolves to its
-/// `route[name]` block.  Matching is span-based, so dotted or
+/// Go-to-definition: the route name at a position of the first of
+/// `files` resolves to the block of its kind that defines it, as the
+/// index of the file and the block's position.  The first file is
+/// searched first.  Matching is span-based, so dotted or
 /// colon-carrying names like `to.b` or `htable:mod-init` resolve
 /// whole.
-pub fn definition_of(doc: &str, line: u32, col: u32) -> Option<Located> {
-    let name = analyze::route_refs(doc)
-        .into_iter()
-        .find(|r| in_span(r, &r.name, line, col))?
-        .name;
-    // only main-table blocks are route() targets
-    analyze::route_blocks(doc)
-        .into_iter()
-        .filter(|b| b.kind == "route")
-        .map(|b| Located {
-            name: b.name,
-            line: b.line,
-            col: b.col,
-        })
-        .find(|d| d.name == name)
+pub fn definition_of(
+    files: &[(std::path::PathBuf, String)],
+    line: u32,
+    col: u32,
+) -> Option<(usize, Located)> {
+    let symbol = route_symbol(&files.first()?.1, line, col)?;
+    let bindings = Bindings::new(files);
+    let name = bindings.expand(&symbol.at.name, symbol.quoted);
+    files.iter().enumerate().find_map(|(i, (_, text))| {
+        analyze::route_blocks(text)
+            .into_iter()
+            .find(|b| b.kind == symbol.ns.kind() && bindings.defines(b, &name))
+            .map(|b| {
+                (
+                    i,
+                    Located {
+                        name: b.name,
+                        line: b.line,
+                        col: b.col,
+                    },
+                )
+            })
+    })
 }
 
 /// The innermost route-family block whose extent covers `line`.
@@ -792,42 +917,251 @@ pub enum RouteNs {
     Kind(String),
 }
 
+impl RouteNs {
+    /// The keyword of the blocks that define names in it.
+    fn kind(&self) -> &str {
+        match self {
+            RouteNs::Main => "route",
+            RouteNs::Kind(k) => k,
+        }
+    }
+}
+
+/// A route name in a document: where it stands and the table it is
+/// looked up in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteSymbol {
+    /// The name as written.
+    pub at: Located,
+    /// Its table.
+    pub ns: RouteNs,
+    /// Written in quotes, where no `#!define` replaces it.
+    pub quoted: bool,
+}
+
 /// The route-name symbol whose span covers byte position (line, col)
-/// — at a `route(name)` call site or at the NAME inside any named
-/// block — together with its namespace.  Unnamed blocks have no
-/// symbol.
-pub fn route_symbol_ns_at(doc: &str, line: u32, col: u32) -> Option<(String, RouteNs)> {
-    if let Some(r) = analyze::route_refs(doc)
-        .into_iter()
-        .find(|r| in_span(r, &r.name, line, col))
-    {
-        return Some((r.name, RouteNs::Main));
+/// — at a `route(name)` call site, in a string that names a route, or
+/// at the NAME inside any named block.  Unnamed blocks have no symbol.
+pub fn route_symbol(doc: &str, line: u32, col: u32) -> Option<RouteSymbol> {
+    let lines = Lines::new(doc);
+    let symbol = |at: Located, ns: RouteNs| RouteSymbol {
+        quoted: analyze::is_quoted(doc, &lines, at.line, at.col),
+        at,
+        ns,
+    };
+    let under = |at: &Located| in_span(at, &at.name, line, col);
+    if let Some(r) = analyze::route_refs(doc).into_iter().find(under) {
+        return Some(symbol(r, RouteNs::Main));
     }
     if let Some((r, kind)) = analyze::armed_route_refs(doc)
         .into_iter()
-        .find(|(r, _)| in_span(r, &r.name, line, col))
+        .find(|(r, _)| under(r))
     {
-        return Some((r.name, RouteNs::Kind(kind.to_string())));
+        return Some(symbol(r, RouteNs::Kind(kind.to_string())));
+    }
+    if let Some(r) = route_strings(doc, save_takes_a_route(&loaded_names(doc)))
+        .into_iter()
+        .find(under)
+    {
+        return Some(symbol(r, RouteNs::Main));
     }
     analyze::route_blocks(doc)
         .into_iter()
         .filter(|b| !b.name.is_empty())
-        .find(|b| {
-            let at = Located {
-                name: b.name.clone(),
-                line: b.name_line,
-                col: b.name_col,
-            };
-            in_span(&at, &b.name, line, col)
-        })
         .map(|b| {
             let ns = if b.kind == "route" {
                 RouteNs::Main
             } else {
-                RouteNs::Kind(b.kind.clone())
+                RouteNs::Kind(b.kind)
             };
-            (b.name, ns)
+            let at = Located {
+                name: b.name,
+                line: b.name_line,
+                col: b.name_col,
+            };
+            (at, ns)
         })
+        .find(|(at, _)| under(at))
+        .map(|(at, ns)| symbol(at, ns))
+}
+
+/// [`route_symbol`], name and namespace only.
+pub fn route_symbol_ns_at(doc: &str, line: u32, col: u32) -> Option<(String, RouteNs)> {
+    route_symbol(doc, line, col).map(|s| (s.at.name, s.ns))
+}
+
+/// What a `#!define` in the closure replaces the name at `symbol`
+/// with, if one does.  Renaming that spelling alone would change which
+/// route it means.
+pub fn define_behind(
+    files: &[(std::path::PathBuf, String)],
+    symbol: &RouteSymbol,
+) -> Option<String> {
+    let bindings = Bindings::new(files);
+    let expanded = bindings.expand(&symbol.at.name, symbol.quoted);
+    (expanded != symbol.at.name).then_some(expanded)
+}
+
+/// Does a `#!define` in the closure replace the bare name `name`?
+pub fn is_defined(files: &[(std::path::PathBuf, String)], name: &str) -> bool {
+    Bindings::new(files).bare.contains_key(name)
+}
+
+/// The functions whose argument names a main-table route, and which
+/// arguments do, counted from 0.  Their fixups look the string up in
+/// `main_rt` when the configuration is read or when the call runs;
+/// from the `cmd_export_t` tables of the 6.1.5 modules `async`,
+/// `cfgutils`, `db2_ops`, `http_async_client`, `ims_auth`,
+/// `ims_charging`, `ims_icscf`, `ims_qos`, `ims_qos_npn`,
+/// `ims_registrar_scscf`, `jsonrpcc`, `siprepo`, `textopsx` and `tmx`.
+const ROUTE_ARGUMENTS: &[(&str, &[usize])] = &[
+    ("I_perform_location_information_request", &[0]),
+    ("I_perform_user_authorization_request", &[0]),
+    ("Ro_CCR", &[0]),
+    ("Rx_AAR", &[0]),
+    ("Rx_AAR_Register", &[0]),
+    ("assign_server_unreg", &[0]),
+    ("async_ms_route", &[0]),
+    ("async_route", &[0]),
+    ("async_task_data", &[0]),
+    ("async_task_group_data", &[0]),
+    ("async_task_group_route", &[0]),
+    ("async_task_route", &[0]),
+    ("check_route_exists", &[0]),
+    ("db_foreach", &[1]),
+    ("http_async_query", &[1]),
+    ("ims_proxy_challenge", &[0]),
+    ("ims_www_challenge", &[0]),
+    ("ims_www_resync_auth", &[0]),
+    ("jsonrpc_request", &[2, 3]),
+    ("msg_changed_route", &[0]),
+    ("route_if_exists", &[0]),
+    ("sr_msg_async_pull", &[3]),
+    ("sr_msg_pull", &[2]),
+    ("t_continue", &[2]),
+];
+
+/// Is the first argument of `save` a route?  It is in
+/// `ims_registrar_scscf` (save.c 6.1.5:1503), and a location table in
+/// `registrar`.
+fn save_takes_a_route(loaded: &[String]) -> bool {
+    let has = |m: &str| loaded.iter().any(|l| l == m);
+    has("ims_registrar_scscf") && !has("registrar")
+}
+
+/// Every string in `text` that is the whole of a [`ROUTE_ARGUMENTS`]
+/// argument, at the name inside its quotes.
+fn route_strings(text: &str, save: bool) -> Vec<Located> {
+    let lines = Lines::new(text);
+    let mut out = Vec::new();
+    for call in analyze::calls(text) {
+        let places = match ROUTE_ARGUMENTS.iter().find(|(f, _)| *f == call.name) {
+            Some((_, places)) => *places,
+            None if save && call.name == "save" && call.args.len() > 1 => &[0],
+            None => continue,
+        };
+        for &(line, col) in places.iter().filter_map(|&n| call.args.get(n)) {
+            let arg = &text[lines.offset(line, col)..];
+            let Some(quote) = arg.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+                continue;
+            };
+            let Some((name, rest)) = arg[1..].split_once(quote) else {
+                continue;
+            };
+            let plain = |c: u8| analyze::is_word_byte(c) || matches!(c, b'.' | b':' | b'-');
+            if !name.is_empty()
+                && name.bytes().all(plain)
+                && rest.trim_start().starts_with([',', ')'])
+            {
+                out.push(Located {
+                    name: name.to_string(),
+                    line,
+                    col: col + 1,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// One use of a route name in an include closure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteUse {
+    /// The index of the file it is in.
+    pub file: usize,
+    /// The name as written.
+    pub at: Located,
+    /// Does it define the route?
+    pub is_def: bool,
+}
+
+/// Every place in `files` that means route `name` of `ns`: the
+/// definitions and calls [`ns_occurrences`] finds, the strings that
+/// name a main-table route to a module function, and the `#!define`
+/// values that become the name.  A name a `#!define` replaces is
+/// matched by what it becomes.
+pub fn route_uses(
+    files: &[(std::path::PathBuf, String)],
+    name: &str,
+    ns: &RouteNs,
+) -> Vec<RouteUse> {
+    let bindings = Bindings::new(files);
+    let save = save_takes_a_route(&loaded_modules_multi(files));
+    let aliases = alias_occurrences(files, name, ns);
+    let mut out = Vec::new();
+    for (file, (_, text)) in files.iter().enumerate() {
+        let lines = Lines::new(text);
+        let strings = if *ns == RouteNs::Main {
+            route_strings(text, save)
+        } else {
+            Vec::new()
+        };
+        let written = ns_names(text, ns)
+            .into_iter()
+            .chain(strings.into_iter().map(|at| (at, false)))
+            .filter(|(at, _)| {
+                let quoted = analyze::is_quoted(text, &lines, at.line, at.col);
+                bindings.expand(&at.name, quoted) == name
+            });
+        let here = aliases.iter().filter(|(f, _)| *f == file);
+        out.extend(
+            written
+                .chain(here.map(|(_, at)| (at.clone(), false)))
+                .map(|(at, is_def)| RouteUse { file, at, is_def }),
+        );
+    }
+    out
+}
+
+/// The named main-table routes the first of `files` defines, each with
+/// how often the closure calls it or names it in a string.  `index` is
+/// that file's.
+pub fn route_use_counts<'a>(
+    files: &[(std::path::PathBuf, String)],
+    index: &'a DocIndex,
+) -> Vec<(&'a analyze::Block, usize)> {
+    let bindings = Bindings::new(files);
+    let save = save_takes_a_route(&loaded_modules_multi(files));
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, (_, text)) in files.iter().enumerate() {
+        let lines = Lines::new(text);
+        let refs = if i == 0 {
+            std::borrow::Cow::Borrowed(index.refs.as_slice())
+        } else {
+            analyze::route_refs(text).into()
+        };
+        for r in refs.iter().chain(&route_strings(text, save)) {
+            let quoted = analyze::is_quoted(text, &lines, r.line, r.col);
+            *counts.entry(bindings.expand(&r.name, quoted)).or_insert(0) += 1;
+        }
+    }
+    index
+        .blocks
+        .iter()
+        // only main-table (kind "route") names are route()-callable
+        .filter(|b| b.kind == "route" && !b.name.is_empty())
+        .map(|b| (b, counts.get(&bindings.definition(b)).copied().unwrap_or(0)))
+        .collect()
 }
 
 /// Where `new_name` is already defined in namespace `ns` across
@@ -841,14 +1175,11 @@ pub fn rename_conflict(
     new_name: &str,
     ns: &RouteNs,
 ) -> Option<(std::path::PathBuf, Located)> {
-    let kind = match ns {
-        RouteNs::Main => "route",
-        RouteNs::Kind(k) => k.as_str(),
-    };
+    let bindings = Bindings::new(files);
     files.iter().find_map(|(p, t)| {
         analyze::route_blocks(t)
             .into_iter()
-            .find(|b| b.kind == kind && b.name == new_name)
+            .find(|b| b.kind == ns.kind() && bindings.defines(b, new_name))
             .map(|b| {
                 (
                     p.clone(),
@@ -888,32 +1219,26 @@ pub fn route_symbol_at(doc: &str, line: u32, col: u32) -> Option<String> {
 /// and branch routes, the strings `t_on_failure`, `t_on_reply` and
 /// `t_on_branch` arm them with ([`analyze::armed_route_refs`]).
 pub fn ns_occurrences(doc: &str, name: &str, ns: &RouteNs) -> Vec<(Located, bool)> {
-    if name.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<(Located, bool)> = Vec::new();
-    if *ns == RouteNs::Main {
-        out.extend(
-            analyze::route_refs(doc)
-                .into_iter()
-                .filter(|r| r.name == name)
-                .map(|r| (r, false)),
-        );
-    }
-    let want_kind = match ns {
-        RouteNs::Main => "route",
-        RouteNs::Kind(k) => k.as_str(),
+    let mut out = ns_names(doc, ns);
+    out.retain(|(l, _)| l.name == name);
+    out
+}
+
+/// Every route name of `ns` in `doc`; see [`ns_occurrences`].
+fn ns_names(doc: &str, ns: &RouteNs) -> Vec<(Located, bool)> {
+    let mut out: Vec<(Located, bool)> = match ns {
+        RouteNs::Main => analyze::route_refs(doc)
+            .into_iter()
+            .map(|r| (r, false))
+            .collect(),
+        RouteNs::Kind(k) => analyze::armed_route_refs(doc)
+            .into_iter()
+            .filter(|(_, kind)| kind == k)
+            .map(|(r, _)| (r, false))
+            .collect(),
     };
-    if let RouteNs::Kind(k) = ns {
-        out.extend(
-            analyze::armed_route_refs(doc)
-                .into_iter()
-                .filter(|(r, kind)| r.name == name && kind == k)
-                .map(|(r, _)| (r, false)),
-        );
-    }
     for b in analyze::route_blocks(doc) {
-        if b.name == name && b.kind == want_kind {
+        if !b.name.is_empty() && b.kind == ns.kind() {
             out.push((
                 Located {
                     name: b.name,
@@ -927,27 +1252,52 @@ pub fn ns_occurrences(doc: &str, name: &str, ns: &RouteNs) -> Vec<(Located, bool
     out
 }
 
-/// The `#!define` values across `files` that name route `name` and
-/// are used as a `route(...)` target somewhere in the closure.
+/// The `#!define` values across `files` that name main-table route
+/// `name` and are used as a route name somewhere in the closure, in a
+/// call or a definition.
 ///
 /// Rename rewrites these along with `route[NAME]` and `route(NAME)`:
 /// without them, `route(R)` under `#!define R NAME` would expand to a
 /// route that no longer exists.  A define that merely holds the same
-/// text and is never a route target is left alone.  The span is the
+/// text and is never a route name is left alone.  The span is the
 /// value itself, inside its quotes when it has them.
 pub fn define_alias_occurrences(
     files: &[(std::path::PathBuf, String)],
     name: &str,
 ) -> Vec<(std::path::PathBuf, Located)> {
-    let targets: std::collections::HashSet<String> = files
+    alias_occurrences(files, name, &RouteNs::Main)
+        .into_iter()
+        .map(|(i, l)| (files[i].0.clone(), l))
+        .collect()
+}
+
+/// [`define_alias_occurrences`] for any namespace, by file index.
+fn alias_occurrences(
+    files: &[(std::path::PathBuf, String)],
+    name: &str,
+    ns: &RouteNs,
+) -> Vec<(usize, Located)> {
+    // the names written as routes, and whether in quotes
+    let targets: std::collections::HashSet<(String, bool)> = files
         .iter()
-        .flat_map(|(_, t)| analyze::route_refs(t))
-        .map(|r| r.name)
+        .flat_map(|(_, t)| {
+            let lines = Lines::new(t);
+            ns_names(t, ns).into_iter().map(move |(l, _)| {
+                let quoted = analyze::is_quoted(t, &lines, l.line, l.col);
+                (l.name, quoted)
+            })
+        })
         .collect();
     let mut out = Vec::new();
-    for (p, t) in files {
+    for (i, (_, t)) in files.iter().enumerate() {
         for d in analyze::defines(t) {
-            if unquote(&d.value) != name || !targets.contains(&d.name) {
+            if unquote(&d.value) != name {
+                continue;
+            }
+            let quoted_too = replaces_strings(&d);
+            if !targets.contains(&(d.name.clone(), false))
+                && !(quoted_too && targets.contains(&(d.name.clone(), true)))
+            {
                 continue;
             }
             let Some(line) = t.lines().nth(d.line as usize) else {
@@ -966,7 +1316,7 @@ pub fn define_alias_occurrences(
                 continue;
             }
             out.push((
-                p.clone(),
+                i,
                 Located {
                     name: name.to_string(),
                     line: d.line,
@@ -1200,7 +1550,7 @@ const INCLUDE_MAX_DEPTH: usize = 10;
 /// cost is the one case where the two differ: if `sites` is itself a
 /// symlink, the OS reads `sites/../common` relative to the LINK's
 /// target and this does not.
-fn lexically_normal(p: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn lexically_normal(p: &std::path::Path) -> std::path::PathBuf {
     use std::path::Component;
     let mut out = std::path::PathBuf::new();
     for c in p.components() {
@@ -1298,6 +1648,29 @@ const CONFIG_EXTENSIONS: [&str; 3] = ["cfg", "inc", "m4"];
 /// configuration, built from the same list so the two cannot drift.
 pub fn config_watch_glob() -> String {
     format!("**/*.{{{}}}", CONFIG_EXTENSIONS.join(","))
+}
+
+/// The file names `client/package.json` gives the Kamailio language.
+pub const FILE_NAMES: [&str; 1] = ["kamailio.cfg"];
+
+/// The file name patterns it gives it: one `*` each, for any run of
+/// characters.
+pub const FILE_NAME_PATTERNS: [&str; 2] = ["kamailio*.cfg", "*.kamailio.cfg"];
+
+/// Is `path` named as a main Kamailio configuration?  Every other
+/// `.cfg` in a folder can belong to another program.
+pub fn named_as_config(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    FILE_NAMES.contains(&name)
+        || FILE_NAME_PATTERNS.iter().any(|p| {
+            p.split_once('*').is_some_and(|(head, tail)| {
+                name.len() >= head.len() + tail.len()
+                    && name.starts_with(head)
+                    && name.ends_with(tail)
+            })
+        })
 }
 
 /// Whether the sweep should treat `path` as a possible configuration.
@@ -1594,6 +1967,24 @@ pub fn closure_bound_diagnostic() -> AnalyzerDiag {
     }
 }
 
+/// Can opening `path` change what one of `files` includes?  True when
+/// an include in them could name it, whether or not it exists: a file
+/// that is gone is in no closure any more.  `root_dir` is the main
+/// config's directory.
+pub fn could_include(
+    root_dir: Option<&std::path::Path>,
+    files: &[(std::path::PathBuf, String)],
+    path: &std::path::Path,
+) -> bool {
+    files.iter().any(|(from, text)| {
+        analyze::includes(text).iter().any(|inc| {
+            include_candidates(root_dir, from, &inc.name)
+                .iter()
+                .any(|c| c == path)
+        })
+    })
+}
+
 /// Module names loaded anywhere in the closure, deduplicated.
 pub fn loaded_modules_multi(files: &[(std::path::PathBuf, String)]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -1650,21 +2041,105 @@ pub struct AnalyzerDiag {
     pub message: String,
 }
 
-/// Expand a name through the `#!define` table.
-///
-/// The preprocessor substitutes textually and a definition may name
-/// another definition, so the chain is followed — but only so far: a
-/// circular pair (`#!define A B` / `#!define B A`) is legal text and
-/// must terminate rather than spin.
+/// How an edit moved the lines of a document: the lines before the
+/// first difference stay, those after the last one shift.
+pub struct LineShift {
+    /// Lines the two texts share from the top.
+    same: u32,
+    /// The first line of the old text after the last difference.
+    resume: u32,
+    /// What the shift adds to a line number.
+    by: i64,
+}
+
+impl LineShift {
+    /// Compare a document before and after an edit.
+    pub fn between(old: &str, new: &str) -> Self {
+        let (o, n): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
+        let shorter = o.len().min(n.len());
+        let same = (0..shorter).take_while(|&i| o[i] == n[i]).count();
+        let tail = (0..shorter - same)
+            .take_while(|&i| o[o.len() - 1 - i] == n[n.len() - 1 - i])
+            .count();
+        LineShift {
+            same: same as u32,
+            resume: (o.len() - tail) as u32,
+            by: n.len() as i64 - o.len() as i64,
+        }
+    }
+
+    /// Where the lines `start..=end` of the old text are now, or None
+    /// when the edit touched them.
+    pub fn apply(&self, start: u32, end: u32) -> Option<(u32, u32)> {
+        if end < self.same {
+            return Some((start, end));
+        }
+        let moved = |line: u32| u32::try_from(i64::from(line) + self.by).ok();
+        (start >= self.resume)
+            .then(|| moved(start).zip(moved(end)))
+            .flatten()
+    }
+}
+
+/// Does this define replace text inside quotes too?  A `#!substdef` is
+/// also a `#!subst`, which cfg.lex applies to strings (6.1.5:1332 and
+/// 1362, `pp_subst_run`); any other define replaces only an ID token.
+fn replaces_strings(d: &analyze::Define) -> bool {
+    d.directive.starts_with("substdef")
+}
+
+/// The `#!define`s of a closure, as they apply to route names.
+struct Bindings {
+    /// What replaces a bare name.
+    bare: std::collections::HashMap<String, String>,
+    /// What replaces a name in quotes.
+    quoted: std::collections::HashMap<String, String>,
+}
+
+impl Bindings {
+    fn new(files: &[(std::path::PathBuf, String)]) -> Self {
+        Bindings {
+            bare: define_map(files, &|_| true),
+            quoted: define_map(files, &replaces_strings),
+        }
+    }
+
+    /// The name after `#!define`s; empty for a define with no value.
+    fn expand(&self, name: &str, quoted: bool) -> String {
+        expand_define(name, if quoted { &self.quoted } else { &self.bare })
+    }
+
+    /// The name of the route a block defines; as written when a define
+    /// leaves nothing of it.
+    fn definition(&self, b: &analyze::Block) -> String {
+        let name = self.expand(&b.name, b.quoted);
+        if name.is_empty() {
+            b.name.clone()
+        } else {
+            name
+        }
+    }
+
+    /// Does the block define route `name`?
+    fn defines(&self, b: &analyze::Block, name: &str) -> bool {
+        !b.name.is_empty() && self.definition(b) == name
+    }
+}
+
 /// The `#!define` bindings of a closure, applied in reading order the
 /// way `pp_define` in cfg.lex applies them: `#!trydef` keeps a value
 /// already there, `#!redefine` replaces it, and a plain `#!define` of
 /// a bound name is an error the checker reports, so the first value
 /// stands.  A value wrapped in one pair of quotes is the text inside
 /// them: `#!define R "MYROUTE"` makes `route(R)` call `route[MYROUTE]`.
-fn define_map(files: &[(std::path::PathBuf, String)]) -> std::collections::HashMap<String, String> {
+/// Only the defines `counts` accepts are read.
+fn define_map(
+    files: &[(std::path::PathBuf, String)],
+    counts: &dyn Fn(&analyze::Define) -> bool,
+) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
-    for d in files.iter().flat_map(|(_, t)| analyze::defines(t)) {
+    let all = files.iter().flat_map(|(_, t)| analyze::defines(t));
+    for d in all.filter(|d| counts(d)) {
         let value = unquote(&d.value).to_string();
         if matches!(d.directive.as_str(), "redefine" | "redef") {
             map.insert(d.name, value);
@@ -1685,6 +2160,12 @@ fn unquote(s: &str) -> &str {
     s
 }
 
+/// Expand a name through the `#!define` table.
+///
+/// The preprocessor substitutes textually and a definition may name
+/// another definition, so the chain is followed — but only so far: a
+/// circular pair (`#!define A B` / `#!define B A`) is legal text and
+/// must terminate rather than spin.
 fn expand_define(name: &str, defines: &std::collections::HashMap<String, String>) -> String {
     let mut cur = name.to_string();
     for _ in 0..8 {
@@ -1696,10 +2177,120 @@ fn expand_define(name: &str, defines: &std::collections::HashMap<String, String>
     cur
 }
 
+/// Which lines of a closure's files can be read in one run.  Built as
+/// far as it is asked: most closures have no name defined twice.
+struct ReadTogether<'a> {
+    files: &'a [(std::path::PathBuf, String)],
+    conditions: Vec<std::cell::OnceCell<analyze::Conditions>>,
+    /// Per file, the directives that include it: file and line.
+    sites: std::cell::OnceCell<Vec<Vec<(usize, u32)>>>,
+    /// Per file, the names it `#!define`s.
+    defined: std::cell::OnceCell<Vec<std::collections::HashSet<String>>>,
+}
+
+impl<'a> ReadTogether<'a> {
+    /// The most ways to reach one file that are compared; past it the
+    /// rest are taken to be like these.
+    const MAX_CHAINS: usize = 16;
+
+    fn new(files: &'a [(std::path::PathBuf, String)]) -> Self {
+        ReadTogether {
+            files,
+            conditions: files.iter().map(|_| Default::default()).collect(),
+            sites: Default::default(),
+            defined: Default::default(),
+        }
+    }
+
+    fn sites(&self) -> &[Vec<(usize, u32)>] {
+        self.sites.get_or_init(|| {
+            let index: std::collections::HashMap<&std::path::Path, usize> = self
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, (p, _))| (p.as_path(), i))
+                .collect();
+            let mut sites = vec![Vec::new(); self.files.len()];
+            for (from, (path, text)) in self.files.iter().enumerate() {
+                for l in analyze::include_links(text) {
+                    let target = include_candidates(None, path, &l.path)
+                        .iter()
+                        .find_map(|c| index.get(c.as_path()).copied());
+                    if let Some(target) = target {
+                        sites[target].push((from, l.dir_line));
+                    }
+                }
+            }
+            sites
+        })
+    }
+
+    /// Every way to `at`: the place, the directive that includes its
+    /// file, the one that includes that file, and so on.
+    fn chains(&self, at: (usize, u32)) -> Vec<Vec<(usize, u32)>> {
+        let mut done = Vec::new();
+        let mut open = vec![vec![at]];
+        while let Some(chain) = open.pop() {
+            if done.len() == Self::MAX_CHAINS {
+                break;
+            }
+            let (file, _) = chain[chain.len() - 1];
+            let before = open.len();
+            for site in &self.sites()[file] {
+                if !chain.iter().any(|(f, _)| *f == site.0) {
+                    let mut longer = chain.clone();
+                    longer.push(*site);
+                    open.push(longer);
+                }
+            }
+            if open.len() == before {
+                done.push(chain);
+            }
+        }
+        done
+    }
+
+    /// Can two lines of file `file` never both be read?
+    fn exclusive_in(&self, file: usize, a: u32, b: u32) -> bool {
+        let elsewhere = |symbol: &str| {
+            let defined = self.defined.get_or_init(|| {
+                self.files
+                    .iter()
+                    .map(|(_, t)| analyze::defines(t).into_iter().map(|d| d.name).collect())
+                    .collect()
+            });
+            defined
+                .iter()
+                .enumerate()
+                .any(|(i, names)| i != file && names.contains(symbol))
+        };
+        self.conditions[file]
+            .get_or_init(|| analyze::Conditions::new(&self.files[file].1))
+            .exclusive(a, b, &elsewhere)
+    }
+
+    /// Can two places, each a file and a line, never both be read?
+    /// Every way to the one has to part from every way to the other in
+    /// a conditional of some file they share.
+    fn exclusive(&self, a: (usize, u32), b: (usize, u32)) -> bool {
+        if a.0 == b.0 {
+            return self.exclusive_in(a.0, a.1, b.1);
+        }
+        let others = self.chains(b);
+        self.chains(a).iter().all(|x| {
+            others.iter().all(|y| {
+                x.iter()
+                    .any(|&(f, l)| y.iter().any(|&(g, m)| f == g && self.exclusive_in(f, l, m)))
+            })
+        })
+    }
+}
+
 /// Analyzer diagnostics for `text` (the file at `path`): `route(x)`
 /// calls whose target is defined nowhere in the include closure, and
-/// duplicate route definitions (every occurrence after the first is
-/// flagged).  Only positions in the current file are reported.
+/// duplicate route definitions (every occurrence in the file after the
+/// first, and any that another file repeats).  Only positions in the
+/// current file are reported.
 pub fn analyzer_diagnostics(
     path: &std::path::Path,
     text: &str,
@@ -1721,18 +2312,30 @@ pub fn analyzer_diagnostics_in_closure(
     path: &std::path::Path,
     text: &str,
 ) -> Vec<AnalyzerDiag> {
-    let blocks = route_blocks_multi(files);
-    // route(x) invokes only the MAIN table: route[x] blocks (kamailio
-    // keeps per-kind tables; failure_route[x] does not satisfy it)
-    let defined: std::collections::HashSet<&str> = blocks
-        .iter()
-        .filter(|(_, b)| b.kind == "route" && !b.name.is_empty())
-        .map(|(_, b)| b.name.as_str())
-        .collect();
     // `#!define` bindings from the whole closure: the preprocessor
-    // expands a route target before the parser ever sees it, so a
-    // route reached through an alias is not undefined
-    let define_map = define_map(files);
+    // expands a bare route name before the parser ever sees it, in a
+    // definition as in a call
+    let bindings = Bindings::new(files);
+    // where each name is defined, PER KIND (cross-kind same-name
+    // configs are legal), as file index and line
+    let mut defined: std::collections::HashMap<(String, String), Vec<(usize, u32)>> =
+        std::collections::HashMap::new();
+    let mut own: Vec<(usize, analyze::Block)> = Vec::new();
+    for (i, (p, t)) in files.iter().enumerate() {
+        for b in analyze::route_blocks(t) {
+            if b.name.is_empty() {
+                continue;
+            }
+            defined
+                .entry((b.kind.clone(), bindings.definition(&b)))
+                .or_default()
+                .push((i, b.line));
+            if p == path {
+                own.push((i, b));
+            }
+        }
+    }
+    let lines = Lines::new(text);
     let mut out = Vec::new();
     for r in analyze::route_refs(text) {
         // route(N) is a runtime rval expression (index/name dispatch):
@@ -1740,14 +2343,20 @@ pub fn analyzer_diagnostics_in_closure(
         if r.name.is_empty() || r.name.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let expanded = expand_define(&r.name, &define_map);
+        let quoted = analyze::is_quoted(text, &lines, r.line, r.col);
+        let expanded = bindings.expand(&r.name, quoted);
         let via_define = expanded != r.name;
         // a bare `#!define NAME` expands to nothing: the result is
         // `route()`, which the real parser rejects — not ours to call
         if expanded.is_empty() || expanded.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        if !defined.contains(expanded.as_str()) {
+        // route(x) invokes only the MAIN table: route[x] blocks
+        // (kamailio keeps per-kind tables; failure_route[x] does not
+        // satisfy it)
+        let key = ("route".to_string(), expanded);
+        if !defined.contains_key(&key) {
+            let expanded = key.1;
             out.push(AnalyzerDiag {
                 line: r.line,
                 col_start: r.col,
@@ -1766,38 +2375,26 @@ pub fn analyzer_diagnostics_in_closure(
             });
         }
     }
-    // duplicate definitions across the closure, PER KIND (cross-kind
-    // same-name configs are legal); flag current-file ones.  Two
-    // definitions in different branches of one #!ifdef/#!else are
-    // never both read, so they do not clash with each other.
-    let paths: std::collections::HashMap<&std::path::Path, Vec<Vec<(u32, u32)>>> = files
-        .iter()
-        .map(|(p, t)| (p.as_path(), analyze::cond_paths(t)))
-        .collect();
-    let cond_of = |p: &std::path::Path, line: u32| -> &[(u32, u32)] {
-        paths
-            .get(p)
-            .and_then(|v| v.get(line as usize))
-            .map_or(&[], |v| v.as_slice())
-    };
-    let mut seen: std::collections::HashMap<(&str, &str), Vec<(&std::path::Path, u32)>> =
-        std::collections::HashMap::new();
-    for (p, b) in &blocks {
-        if b.name.is_empty() {
-            continue;
-        }
-        let earlier = seen.entry((b.kind.as_str(), b.name.as_str())).or_default();
-        let clashes = earlier.iter().any(|(ep, el)| {
-            !(*ep == p.as_path()
-                && analyze::mutually_exclusive(cond_of(ep, *el), cond_of(p, b.line)))
-        });
-        earlier.push((p.as_path(), b.line));
-        if clashes && p == path {
+    // Definitions the run can read both of are a `duplicate route`.  In
+    // one file the first is not flagged; which of two files is read
+    // first the other file decides, so each flags its own.
+    let together = ReadTogether::new(files);
+    for (at, b) in own {
+        let here = (at, b.line);
+        let clash = defined[&(b.kind.clone(), bindings.definition(&b))]
+            .iter()
+            .filter(|(file, line)| *file != at || *line < b.line)
+            .find(|&&other| !together.exclusive(here, other));
+        if let Some(&(file, _)) = clash {
+            let mut message = format!("{} '{}' is defined more than once", b.kind, b.name);
+            if file != at {
+                message.push_str(&format!(", also in {}", files[file].0.display()));
+            }
             out.push(AnalyzerDiag {
                 line: b.line,
                 col_start: b.col,
                 col_end: b.col + 1,
-                message: format!("{} '{}' is defined more than once", b.kind, b.name),
+                message,
             });
         }
     }
@@ -2050,7 +2647,8 @@ fn called_function_at(line_text: &str, col: u32) -> Option<String> {
 /// (`line`, `col`) in `doc`:
 /// - `unknown command, missing loadmodule?` → load the module that
 ///   exports the function called at that position (one action per
-///   exporting module, skipped when already loaded);
+///   exporting module, skipped when already loaded), after the last
+///   `loadmodule` outside every conditional;
 /// - `route 'x' is not defined` → append a `route[x]` stub (with an
 ///   `exit;` body — empty route bodies are not valid kamailio).
 pub fn quick_fixes(
@@ -2061,6 +2659,7 @@ pub fn quick_fixes(
     col: u32,
 ) -> Vec<QuickFix> {
     let mut out = Vec::new();
+    let eol = line_ending(doc);
     if message.contains("unknown command") {
         let line_text = doc.lines().nth(line as usize).unwrap_or("");
         if let Some(f) = called_function_at(line_text, col) {
@@ -2068,12 +2667,7 @@ pub fn quick_fixes(
                 .into_iter()
                 .map(|m| m.name)
                 .collect();
-            // insertion point: right after the LAST loadmodule line
-            let insert_line = analyze::loaded_modules(doc)
-                .into_iter()
-                .map(|m| m.line + 1)
-                .max()
-                .unwrap_or(0);
+            let insert_line = load_insertion_line(doc);
             for m in catalog {
                 if loaded.contains(&m.name) || !m.functions.iter().any(|x| x.name == f) {
                     continue;
@@ -2082,7 +2676,7 @@ pub fn quick_fixes(
                     title: format!("Load module '{}' (exports {f})", m.name),
                     line: insert_line,
                     col: 0,
-                    insert: format!("loadmodule \"{}.so\"\n", m.name),
+                    insert: format!("loadmodule \"{}.so\"{eol}", m.name),
                 });
             }
         }
@@ -2093,10 +2687,27 @@ pub fn quick_fixes(
             title: format!("Create route[{name}]"),
             line: doc.lines().count() as u32,
             col: 0,
-            insert: format!("\nroute[{name}] {{\n\texit;\n}}\n"),
+            insert: format!("{eol}route[{name}] {{{eol}\texit;{eol}}}{eol}"),
         });
     }
     out
+}
+
+/// The line a new `loadmodule` goes on: after the last one that every
+/// run reads, else after the conditional the last one is in, else the
+/// first line.
+fn load_insertion_line(doc: &str) -> u32 {
+    let conditions = analyze::Conditions::new(doc);
+    let loads = analyze::loadmodule_statements(doc);
+    let always = loads
+        .iter()
+        .rev()
+        .find(|s| conditions.always_read(s.module.line));
+    match (always, loads.last()) {
+        (Some(s), _) => Lines::new(doc).line_col(s.end).0 + 1,
+        (None, Some(s)) => conditions.after_conditional(s.module.line),
+        (None, None) => 0,
+    }
 }
 
 /// Resolve the kamailio binary used for `-c` diagnostics.
@@ -2167,7 +2778,8 @@ pub fn completions_with_core(
     line_prefix: &str,
 ) -> Vec<Comp> {
     let files = [(std::path::PathBuf::new(), doc.to_string())];
-    complete_files(catalog, core, &files, line_prefix)
+    let in_string = analyze::in_string(line_prefix, line_prefix.len());
+    completions_with_core_files(catalog, core, &files, line_prefix, in_string)
 }
 
 /// If the cursor sits in a pseudo-variable context (`$` plus an
@@ -2395,14 +3007,14 @@ fn enumerated_argument(core: &crate::catalog::CoreDocs, line_prefix: &str) -> Op
 const LEVEL_ARGUMENTS: &[(&str, u32)] = &[("xlog", 0), ("xlogl", 0), ("xlogm", 0)];
 
 /// The signature under the cursor: the innermost UNCLOSED call in
-/// `line_prefix` resolved against loaded-module functions first, then
-/// any module's, then core functions.  Returns (signature, doc,
-/// active-parameter index); commas inside strings do not advance the
-/// index and a `#` comment ends the scan.
+/// `line_prefix` resolved against the functions of the `loaded` modules
+/// first, then any module's, then core functions.  Returns (signature,
+/// doc, active-parameter index); commas inside strings do not advance
+/// the index and a `#` comment ends the scan.
 pub fn signature_at(
     catalog: &[ModuleDoc],
     core: &crate::catalog::CoreDocs,
-    doc: &str,
+    loaded: &[String],
     line_prefix: &str,
 ) -> Option<(String, String, u32)> {
     let CallSite {
@@ -2411,10 +3023,6 @@ pub fn signature_at(
     if name.is_empty() {
         return None;
     }
-    let loaded: Vec<String> = analyze::loaded_modules(doc)
-        .into_iter()
-        .map(|m| m.name)
-        .collect();
     let ordered = catalog
         .iter()
         .filter(|m| loaded.contains(&m.name))
@@ -2430,10 +3038,20 @@ pub fn signature_at(
         .map(|f| (f.detail.clone(), f.doc.clone(), commas))
 }
 
-/// Split a signature's parameter list on TOP-LEVEL commas only:
-/// commas inside nested parens/brackets or inside quoted strings
-/// (double or single) do not split.  Empty pieces are dropped.
+/// Split a signature's parameter list on its commas; those inside
+/// nested parentheses or quoted strings (double or single) do not
+/// split.  Square brackets mark optional parameters and are not part of
+/// them: `save(domain, [, flags [, uri]])` has three.  Empty pieces are
+/// dropped.
 pub fn split_params(sig: &str) -> Vec<String> {
+    bracketed_params(sig)
+        .into_iter()
+        .map(|(p, _)| p.to_string())
+        .collect()
+}
+
+/// [`split_params`], each with how many square brackets it is in.
+fn bracketed_params(sig: &str) -> Vec<(&str, i32)> {
     let Some(open) = sig.find('(') else {
         return Vec::new();
     };
@@ -2445,11 +3063,29 @@ pub fn split_params(sig: &str) -> Vec<String> {
     }
     let inner = &sig[open + 1..close];
     let mut out = Vec::new();
-    let mut depth = 0i32;
+    let mut parens = 0i32;
+    let mut brackets = 0i32;
     let mut in_str: Option<u8> = None;
     let mut start = 0usize;
+    // the bracket depth at the first character of the piece's name
+    let mut depth = None;
+    let mut push = |piece: &'_ std::ops::Range<usize>, depth: Option<i32>| {
+        let p = inner[piece.clone()]
+            .trim_start_matches(|c: char| matches!(c, '[' | ']') || c.is_whitespace());
+        let mut p = p.trim_end_matches(|c: char| c == '[' || c.is_whitespace());
+        // a `]` that closes a bracket opened before the piece
+        while p.ends_with(']') && p.matches(']').count() > p.matches('[').count() {
+            p = p[..p.len() - 1].trim_end();
+        }
+        if let Some(depth) = depth.filter(|_| !p.is_empty()) {
+            out.push((p, depth));
+        }
+    };
     let b = inner.as_bytes();
     for (i, &c) in b.iter().enumerate() {
+        if !matches!(c, b'[' | b']' | b',') && !c.is_ascii_whitespace() {
+            depth.get_or_insert(brackets);
+        }
         match in_str {
             Some(q) => {
                 if c == q {
@@ -2458,18 +3094,19 @@ pub fn split_params(sig: &str) -> Vec<String> {
             }
             None => match c {
                 b'"' | b'\'' => in_str = Some(c),
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => depth -= 1,
-                b',' if depth == 0 => {
-                    out.push(inner[start..i].trim().to_string());
+                b'(' => parens += 1,
+                b')' => parens -= 1,
+                b'[' => brackets += 1,
+                b']' => brackets -= 1,
+                b',' if parens == 0 => {
+                    push(&(start..i), depth.take());
                     start = i + 1;
                 }
                 _ => {}
             },
         }
     }
-    out.push(inner[start..].trim().to_string());
-    out.retain(|p| !p.is_empty());
+    push(&(start..inner.len()), depth);
     out
 }
 
@@ -2515,6 +3152,7 @@ fn hover_site(doc: &str, word: &str, line: u32, col: u32) -> HoverSite {
 pub fn hover_markdown_at(
     catalog: &[ModuleDoc],
     core: &crate::catalog::CoreDocs,
+    loaded: &[String],
     doc: &str,
     word: &str,
     line: u32,
@@ -2572,15 +3210,16 @@ pub fn hover_markdown_at(
         }
         HoverSite::Other => {}
     }
-    hover_markdown_with_core(catalog, core, doc, word)
+    hover_markdown_with_core(catalog, core, loaded, word)
 }
 
 /// [`hover_markdown`] plus core functions, core parameters, and
-/// pseudo-variables (`word` may be given without the `$`).
+/// pseudo-variables (`word` may be given without the `$`), for a
+/// configuration that loads the modules `loaded`.
 pub fn hover_markdown_with_core(
     catalog: &[ModuleDoc],
     core: &crate::catalog::CoreDocs,
-    doc: &str,
+    loaded: &[String],
     word: &str,
 ) -> Option<String> {
     // A module the config never loads must not shadow the language.
@@ -2588,7 +3227,6 @@ pub fn hover_markdown_with_core(
     // unreachable without a source tree; with 254 modules always
     // present, hovering the core global `log_facility` resolved to
     // the `acc` modparam of the same name.
-    let loaded = loaded_names(doc);
     if let Some(h) = hover_among(catalog.iter().filter(|m| loaded.contains(&m.name)), word) {
         return Some(h);
     }
@@ -2682,43 +3320,4 @@ impl<K: std::hash::Hash + Eq> DocCache<K> {
     pub fn evict(&self, key: &K) {
         self.0.remove(key);
     }
-}
-
-/// [`ns_occurrences`] over a prebuilt index (the hot handlers'
-/// memoized path); the free-standing function delegates here.
-pub fn ns_occurrences_from(
-    blocks: &[analyze::Block],
-    refs: &[Located],
-    name: &str,
-    ns: &RouteNs,
-) -> Vec<(Located, bool)> {
-    if name.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<(Located, bool)> = Vec::new();
-    if *ns == RouteNs::Main {
-        out.extend(
-            refs.iter()
-                .filter(|r| r.name == name)
-                .cloned()
-                .map(|r| (r, false)),
-        );
-    }
-    let want_kind = match ns {
-        RouteNs::Main => "route",
-        RouteNs::Kind(k) => k.as_str(),
-    };
-    for b in blocks {
-        if b.name == name && b.kind == want_kind {
-            out.push((
-                Located {
-                    name: b.name.clone(),
-                    line: b.name_line,
-                    col: b.name_col,
-                },
-                true,
-            ));
-        }
-    }
-    out
 }

@@ -552,3 +552,35 @@ fn keeps_whitespace_the_preprocessor_reads_after_code() {
         }
     }
 }
+
+#[test]
+fn trailing_whitespace_inside_a_string_or_comment_is_kept() {
+    // cfg.lex 6.1.5:1337 (STRING2) and 1352 (STRING1) take blanks and
+    // newlines of a string as part of its value
+    for text in [
+        "request_route {\n\tsql_query(\"ca\", \"select a,   \n  b from t\");\n}\n",
+        "request_route {\n\t$var(x) = 'one  \n two';\n}\n",
+        "request_route {\n\t/* one  \n\t two */\n\texit;\n}\n",
+        "request_route {\r\n\txlog(\"one  \r\n two\");\r\n}\r\n",
+    ] {
+        assert_eq!(format(text, &tabs()), text, "{text:?}");
+    }
+    // a string that ends on its line keeps nothing after the statement
+    assert_eq!(
+        format("request_route {\n\txlog(\"a \");  \n}\n", &tabs()),
+        "request_route {\n\txlog(\"a \");\n}\n"
+    );
+}
+
+#[test]
+fn the_branches_of_a_conditional_open_one_brace_between_them() {
+    // `kamailio -c` 6.1.5 accepts this text
+    let text = "request_route {\n#!ifdef WITH_TLS\n\tif (proto == TLS) {\n#!else\n\tif (proto == TCP) {\n#!endif\n\t\txlog(\"a\");\n\t}\n\texit;\n}\nroute[X] {\n\texit;\n}\n";
+    assert_eq!(format(text, &tabs()), text);
+    // a block that only the second branch opens is open after it
+    let text = "request_route {\n#!ifdef A\n#!else\n\tif (proto == TCP) {\n#!endif\n\t\txlog(\"a\");\n\t}\n\texit;\n}\n";
+    assert_eq!(format(text, &tabs()), text);
+    // a closing brace in each branch closes one block too
+    let text = "request_route {\n\tif (proto == TLS) {\n#!ifdef A\n\t\txlog(\"a\");\n\t}\n#!else\n\t\txlog(\"b\");\n\t}\n#!endif\n\texit;\n}\n";
+    assert_eq!(format(text, &tabs()), text);
+}

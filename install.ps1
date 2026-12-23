@@ -8,7 +8,7 @@
 $ErrorActionPreference = 'Stop'
 
 $repo = 'NormB/kamailio-lsp'
-$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+$arch, $extArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64', 'arm64' } else { 'x86_64', 'x64' }
 $tag = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest").tag_name
 Write-Host "Installing kamailio-lsp $tag for $arch ..."
 
@@ -19,30 +19,35 @@ Invoke-WebRequest "https://github.com/$repo/releases/download/$tag/kamailio-lsp-
 Expand-Archive -Path $zip -DestinationPath $dest -Force
 Remove-Item $zip
 Write-Host "Server installed: $dest\kamailio-lsp.exe"
-Write-Host "NOTE: add $dest to your PATH if editors other than VS Code need it."
+Write-Host "NOTE: the VS Code extension below carries its own copy of the server."
+Write-Host "      Add $dest to your PATH for other editors and for"
+Write-Host "      'kamailio-lsp check' in a terminal."
 
-$vsix = Join-Path $env:TEMP 'kamailio-lsp-ext.vsix'
-$installed = $false
-foreach ($editor in 'code', 'code-insiders', 'codium') {
-    if (Get-Command $editor -ErrorAction SilentlyContinue) {
-        if (-not (Test-Path $vsix)) {
-            Invoke-WebRequest "https://github.com/$repo/releases/download/$tag/kamailio-lsp-ext-$tag.vsix" -OutFile $vsix
+# the build for this platform: it carries the server
+$ext = "kamailio-lsp-ext-$tag-win32-$extArch.vsix"
+$extUrl = "https://github.com/$repo/releases/download/$tag/$ext"
+$editors = @('code', 'code-insiders', 'codium' |
+    Where-Object { Get-Command $_ -ErrorAction SilentlyContinue })
+if ($editors) {
+    $vsix = Join-Path $env:TEMP $ext
+    try {
+        Invoke-WebRequest $extUrl -OutFile $vsix
+        foreach ($editor in $editors) {
+            & $editor --install-extension $vsix --force | Out-Null
+            Write-Host "Extension installed into $editor."
         }
-        & $editor --install-extension $vsix --force | Out-Null
-        Write-Host "Extension installed into $editor."
-        $installed = $true
+    } finally {
+        Remove-Item $vsix -ErrorAction SilentlyContinue
     }
-}
-if ($installed) {
     Write-Host ""
     Write-Host "NOTE: installing from a file means your editor will NOT offer"
     Write-Host "      updates for this extension - a sideloaded VSIX carries no"
     Write-Host "      marketplace metadata. To get updates, either re-run this"
     Write-Host "      script, or install it from the Extensions view instead."
 }
-if (-not $installed) {
+if (-not $editors) {
     Write-Host "No editor CLI found. Install the extension by hand:"
-    Write-Host "  1. Download: https://github.com/$repo/releases/download/$tag/kamailio-lsp-ext-$tag.vsix"
+    Write-Host "  1. Download: $extUrl"
     Write-Host "  2. In VS Code press Ctrl+Shift+X, click the '...' menu,"
     Write-Host "     choose 'Install from VSIX...' and pick the file."
 }

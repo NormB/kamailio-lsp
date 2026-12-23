@@ -9,6 +9,27 @@ fn disk_loader(p: &std::path::Path) -> Option<String> {
     logic::read_config(p)
 }
 
+/// The absolute path of a file as given on the command line, with `.`
+/// and `..` folded as the include graph folds them.
+fn one_name(file: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(file);
+    logic::lexically_normal(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// The checker to run: `--bin`, else `KAMAILIO_LSP_BIN`, else none.
+///
+/// The checker runs in the config's directory, so a relative path is
+/// made absolute from where `check` was run; a bare name is looked up on
+/// PATH and stays as it is.
+fn checker(flag: Option<String>, env: Option<String>) -> Option<std::path::PathBuf> {
+    let bin = flag.or(env).filter(|b| !b.is_empty())?;
+    if bin.contains(std::path::is_separator) {
+        std::path::absolute(&bin).ok()
+    } else {
+        Some(bin.into())
+    }
+}
+
 /// The include graph the given files sit in.
 ///
 /// `check` is what a git hook and a CI job run, and it has to reach
@@ -17,17 +38,16 @@ fn disk_loader(p: &std::path::Path) -> Option<String> {
 /// other.  The server scans the workspace folders; here the workspace
 /// is the directory holding the files that were named, so passing a
 /// fragment alone still finds the root sitting beside it.
+///
+/// The paths are absolute, so that a file has one name however it was
+/// spelled, and so has the directory above the one `check` ran in.
 fn graph_for(files: &[String]) -> logic::IncludeGraph {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     for f in files {
-        let p = std::path::Path::new(f);
-        let dir = p
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .map(|d| d.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        if !roots.contains(&dir) {
-            roots.push(dir);
+        if let Some(dir) = one_name(f).parent()
+            && !roots.iter().any(|r| r == dir)
+        {
+            roots.push(dir.to_path_buf());
         }
     }
     let (mut configs, _) = logic::scan_configs(&roots, logic::MAX_CONFIG_FILES);
@@ -93,7 +113,7 @@ pub fn run_check(args: &[String]) -> i32 {
         );
         return 2;
     }
-    let bin = logic::resolve_bin(bin_flag.as_deref(), std::env::var("KAMAILIO_LSP_BIN").ok());
+    let bin = checker(bin_flag, std::env::var("KAMAILIO_LSP_BIN").ok());
 
     let graph = graph_for(&files);
 
@@ -157,7 +177,7 @@ pub fn run_check(args: &[String]) -> i32 {
     let mut errors = 0usize;
     let mut warnings = 0usize;
     for f in &files {
-        let path = std::path::Path::new(f);
+        let path = &*one_name(f);
         // the editor's and the include graph's reader, so the three
         // agree about what a file says
         let Some(text) = disk_loader(path) else {
@@ -217,9 +237,6 @@ pub fn run_check(args: &[String]) -> i32 {
         // the real parser, when configured: the same invocation the
         // server uses (-c needs a writable runtime dir even to check)
         if let Some(bin) = &bin {
-            // the checker runs in the config's directory, so it gets a
-            // path that is valid from there: a relative one is not
-            let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
             let mut cmd = std::process::Command::new(bin);
             cmd.args(["-c", "--all-errors", "-Y"])
                 .arg(std::env::temp_dir());
@@ -231,8 +248,8 @@ pub fn run_check(args: &[String]) -> i32 {
             }
             let out = cmd
                 .arg("-f")
-                .arg(&abs)
-                .current_dir(abs.parent().unwrap_or(std::path::Path::new("/")))
+                .arg(path)
+                .current_dir(path.parent().unwrap_or(std::path::Path::new("/")))
                 .output();
             match out {
                 Ok(out) => {
@@ -258,7 +275,7 @@ pub fn run_check(args: &[String]) -> i32 {
                     }
                 }
                 Err(e) => {
-                    eprintln!("{f}: cannot run '{bin} -c': {e}");
+                    eprintln!("{f}: cannot run '{} -c': {e}", bin.display());
                     return 2;
                 }
             }

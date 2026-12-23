@@ -101,6 +101,14 @@ impl tower_lsp_server::ls_types::notification::Notification for CatalogueNotific
     const METHOD: &'static str = "kamailioLsp/catalogue";
 }
 
+/// The checker's diagnostics per document, with the version of the text
+/// their positions are in.
+type CheckResults = std::sync::Arc<DashMap<Uri, (i32, Vec<Diagnostic>)>>;
+
+/// The files of one configuration, path and text, the current document
+/// first.
+type Closure = Vec<(std::path::PathBuf, String)>;
+
 /// LSP backend: document store, doc catalog, and the `-c` runner.
 pub struct Backend {
     client: Client,
@@ -138,6 +146,8 @@ pub struct Backend {
     /// superseded child process).
     check_tasks: DashMap<Uri, tokio::task::JoinHandle<()>>,
     snippet_completions: std::sync::RwLock<bool>,
+    /// The client renders snippet completions.
+    snippet_support: std::sync::RwLock<bool>,
     /// Draw parameter names at documented call sites.
     inlay_parameter_names: std::sync::RwLock<bool>,
     /// The client accepts dynamic `didChangeWatchedFiles` registration.
@@ -153,9 +163,10 @@ pub struct Backend {
     max_diagnostics: std::sync::RwLock<usize>,
     cache_dir_opt: std::sync::RwLock<Option<String>>,
     check_timeout: std::sync::RwLock<std::time::Duration>,
-    /// Last published `-c` results per document; merged with analyzer
-    /// diagnostics on every publish.
-    check_diags: std::sync::Arc<DashMap<Uri, Vec<Diagnostic>>>,
+    /// The last `-c` results per document, and the document version
+    /// their lines are those of; merged with analyzer diagnostics when
+    /// that version is published.
+    check_diags: CheckResults,
     /// Fast analyzer diagnostics between saves (init option).
     analyzer_enabled: std::sync::RwLock<bool>,
     /// didChange generation per document: only the latest debounced
@@ -245,6 +256,7 @@ impl Backend {
             check_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             check_tasks: DashMap::new(),
             snippet_completions: std::sync::RwLock::new(true),
+            snippet_support: std::sync::RwLock::new(false),
             inlay_parameter_names: std::sync::RwLock::new(true),
             watched_files_dynamic: std::sync::RwLock::new(false),
             diagnostics_pulled: std::sync::Arc::new(std::sync::RwLock::new(false)),
@@ -951,7 +963,7 @@ impl Backend {
     /// when it is a root, its ROOT's when it is an included fragment
     /// (open buffers first, disk fallback).  Non-file documents get a
     /// single-entry closure.
-    fn closure_for(&self, uri: &Uri, text: &str) -> Vec<(std::path::PathBuf, String)> {
+    fn closure_for(&self, uri: &Uri, text: &str) -> Closure {
         let Some(path) = uri.to_file_path() else {
             return vec![(std::path::PathBuf::new(), text.to_string())];
         };
@@ -991,12 +1003,59 @@ impl Backend {
         lines.get(n as usize).copied().unwrap_or("")
     }
 
-    /// The route-name symbol (and namespace) under an LSP (UTF-16)
-    /// position, if any.
-    fn route_symbol_at(text: &str, pos: Position) -> Option<(String, logic::RouteNs)> {
+    /// The route-name symbol under an LSP (UTF-16) position, if any.
+    fn route_symbol_at(text: &str, pos: Position) -> Option<logic::RouteSymbol> {
         let line = text.lines().nth(pos.line as usize)?;
         let byte_col = analyze::utf16_to_byte(line, pos.character) as u32;
-        logic::route_symbol_ns_at(text, pos.line, byte_col)
+        logic::route_symbol(text, pos.line, byte_col)
+    }
+
+    /// Every use of the route `symbol` means, across its closure.
+    fn uses_of(
+        files: &[(std::path::PathBuf, String)],
+        symbol: &logic::RouteSymbol,
+    ) -> Vec<logic::RouteUse> {
+        let name = logic::define_behind(files, symbol)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| symbol.at.name.clone());
+        logic::route_uses(files, &name, &symbol.ns)
+    }
+
+    /// [`Self::route_symbol_at`] for a rename: the symbol, or why it
+    /// cannot be renamed.  `None` when there is no route name there.
+    fn renamable_symbol(
+        &self,
+        uri: &Uri,
+        text: &str,
+        pos: Position,
+    ) -> Result<Option<(logic::RouteSymbol, Closure)>> {
+        let refuse = |why: String| Err(tower_lsp_server::jsonrpc::Error::invalid_params(why));
+        let Some(symbol) = Self::route_symbol_at(text, pos) else {
+            return Ok(None);
+        };
+        match &symbol.ns {
+            logic::RouteNs::Kind(k) if k == "event_route" => {
+                // the name is the module's event identifier
+                return refuse(
+                    "event route names are defined by their module and cannot be renamed".into(),
+                );
+            }
+            logic::RouteNs::Kind(k) if !logic::renamable(&symbol.ns) => {
+                return refuse(format!(
+                    "{k} names are referenced from module-function arguments; renaming here would not update those call sites"
+                ));
+            }
+            _ => {}
+        }
+        let files = self.closure_for(uri, text);
+        if let Some(becomes) = logic::define_behind(&files, &symbol) {
+            let name = &symbol.at.name;
+            return refuse(format!(
+                "'{name}' is a #!define name, which Kamailio replaces with '{becomes}' before \
+                 it reads the route: rename '{becomes}', or edit the #!define"
+            ));
+        }
+        Ok(Some((symbol, files)))
     }
 
     /// The URI of one closure entry: the root keeps the request's
@@ -1011,32 +1070,6 @@ impl Backend {
         } else {
             Uri::from_file_path(p)
         }
-    }
-
-    /// The `#!define` values that alias a main-table route, across the
-    /// closure ([`logic::define_alias_occurrences`]); per-kind routes
-    /// have none.
-    fn alias_occurrences(
-        files: &[(std::path::PathBuf, String)],
-        name: &str,
-        ns: &logic::RouteNs,
-    ) -> Vec<(std::path::PathBuf, analyze::Located)> {
-        if *ns == logic::RouteNs::Main {
-            logic::define_alias_occurrences(files, name)
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// The alias occurrences that sit in `path`.
-    fn aliases_in<'a>(
-        aliases: &'a [(std::path::PathBuf, analyze::Located)],
-        path: &'a std::path::Path,
-    ) -> impl Iterator<Item = analyze::Located> + 'a {
-        aliases
-            .iter()
-            .filter(move |(p, _)| p == path)
-            .map(|(_, l)| l.clone())
     }
 
     /// UTF-16 range of one route-name occurrence.
@@ -1151,7 +1184,9 @@ impl Backend {
         let cap = ctx.diag.cap;
         let Some(bin) = ctx.bin.clone() else {
             // -c disabled: analyzer-only pass
-            ctx.diag.check_diags.insert(uri.clone(), Vec::new());
+            ctx.diag
+                .check_diags
+                .insert(uri.clone(), (snap_version, Vec::new()));
             ctx.diag
                 .publish(
                     uri,
@@ -1244,7 +1279,9 @@ impl Backend {
                     )
                     .await;
                 // an incomplete check must not leave stale results pinned
-                ctx.diag.check_diags.insert(uri.clone(), Vec::new());
+                ctx.diag
+                    .check_diags
+                    .insert(uri.clone(), (snap_version, Vec::new()));
                 ctx.diag
                     .publish(uri, snap_version, &snap_text, false, ctx.root.as_deref())
                     .await;
@@ -1259,7 +1296,9 @@ impl Backend {
                     format!("kamailio-lsp: cannot run '{bin} -c' (configure kamailioPath)"),
                 )
                 .await;
-            ctx.diag.check_diags.insert(uri.clone(), Vec::new());
+            ctx.diag
+                .check_diags
+                .insert(uri.clone(), (snap_version, Vec::new()));
             ctx.diag
                 .publish(uri, snap_version, &snap_text, false, ctx.root.as_deref())
                 .await;
@@ -1275,7 +1314,9 @@ impl Backend {
                     ),
                 )
                 .await;
-            ctx.diag.check_diags.insert(uri.clone(), Vec::new());
+            ctx.diag
+                .check_diags
+                .insert(uri.clone(), (snap_version, Vec::new()));
             ctx.diag
                 .publish(uri, snap_version, &snap_text, false, ctx.root.as_deref())
                 .await;
@@ -1377,15 +1418,15 @@ impl Backend {
                 .await;
             diags.truncate(cap);
         }
-        ctx.diag.check_diags.insert(uri.clone(), diags);
+        ctx.diag
+            .check_diags
+            .insert(uri.clone(), (snap_version, diags));
         ctx.diag
             .publish(uri, snap_version, &snap_text, false, ctx.root.as_deref())
             .await;
     }
 }
 
-/// Everything one spawned check task needs, snapshotted at spawn
-/// time so the task owns its state outright.
 /// What publishing a document's diagnostics needs: the stores it
 /// reads and the settings in force when this was taken.  Cheap to
 /// clone, so a spawned task carries its own and needs no `&self`.
@@ -1393,7 +1434,7 @@ impl Backend {
 struct Diagnostics {
     client: Client,
     docs: std::sync::Arc<DashMap<Uri, (i32, String)>>,
-    check_diags: std::sync::Arc<DashMap<Uri, Vec<Diagnostic>>>,
+    check_diags: CheckResults,
     catalog: std::sync::Arc<std::sync::RwLock<Vec<catalog::ModuleDoc>>>,
     catalog_origin: std::sync::Arc<std::sync::RwLock<catalog::CatalogOrigin>>,
     /// Whether this server pushes diagnostics at all.
@@ -1406,9 +1447,11 @@ impl Diagnostics {
     /// The diagnostics for one document: the last checker result plus
     /// a fresh analyzer pass, capped.  Shared by the push path and the
     /// pull one so both can never disagree about what is wrong.
+    /// `version` is that of `text`, for an open document.
     fn merged(
         &self,
         uri: &Uri,
+        version: Option<i32>,
         text: &str,
         open: std::collections::HashMap<std::path::PathBuf, String>,
         root: Option<&std::path::Path>,
@@ -1416,7 +1459,8 @@ impl Diagnostics {
         let mut merged = self
             .check_diags
             .get(uri)
-            .map(|v| v.clone())
+            .filter(|v| Some(v.0) == version)
+            .map(|v| v.1.clone())
             .unwrap_or_default();
         if self.analyzer_enabled
             && let Some(path) = uri.to_file_path()
@@ -1451,7 +1495,7 @@ impl Diagnostics {
             return;
         }
         let open = Backend::open_docs_snapshot_of(&self.docs);
-        let merged = self.merged(uri, text, open, root);
+        let merged = self.merged(uri, Some(version), text, open, root);
         if merged.is_empty() && skip_if_empty {
             return;
         }
@@ -1459,8 +1503,35 @@ impl Diagnostics {
             .publish_diagnostics(uri.clone(), merged, Some(version))
             .await;
     }
+
+    /// Publish every other open document whose include closure holds
+    /// `path`: an edit there can change what is wrong in it.
+    async fn publish_including(&self, path: &std::path::Path, graph: &logic::IncludeGraph) {
+        if !self.pushing {
+            return;
+        }
+        let open: Vec<(Uri, i32, String)> = self
+            .docs
+            .iter()
+            .map(|e| (e.key().clone(), e.value().0, e.value().1.clone()))
+            .collect();
+        for (uri, version, text) in open {
+            let Some(own) = uri.to_file_path().filter(|p| **p != *path) else {
+                continue;
+            };
+            let root = graph.analysis_root(&own);
+            let loader = Backend::make_loader(Backend::open_docs_snapshot_of(&self.docs));
+            let closure = Backend::closure_rooted_at(root.as_deref(), &own, &text, &loader);
+            if closure.iter().any(|(p, _)| p == path) {
+                self.publish(&uri, version, &text, false, root.as_deref())
+                    .await;
+            }
+        }
+    }
 }
 
+/// Everything one spawned check task needs, snapshotted at spawn
+/// time so the task owns its state outright.
 struct CheckCtx {
     /// Where the result goes, and the settings it is published under.
     diag: Diagnostics,
@@ -1541,6 +1612,14 @@ impl LanguageServer for Backend {
             .as_ref()
             .and_then(|t| t.diagnostic.as_ref())
             .is_some();
+        *write_lock(&self.snippet_support) = p
+            .capabilities
+            .text_document
+            .as_ref()
+            .and_then(|t| t.completion.as_ref())
+            .and_then(|c| c.completion_item.as_ref())
+            .and_then(|i| i.snippet_support)
+            .unwrap_or(false);
         *write_lock(&self.diagnostics_refresh) = p
             .capabilities
             .workspace
@@ -1795,6 +1874,28 @@ impl LanguageServer for Backend {
                 .map(|p| logic::resolved_includes(&p, text).into_iter().collect())
                 .unwrap_or_default()
         };
+        // the checker's results go with the lines they are on; those the
+        // edit touched wait for the next check
+        if let Some(mut stored) = self.check_diags.get_mut(&uri) {
+            let (at, diags) = &mut *stored;
+            match &previous {
+                Some((old_version, old)) if old_version == at => {
+                    if !diags.is_empty() {
+                        let shift = logic::LineShift::between(old, &change.text);
+                        diags.retain_mut(|d| {
+                            let moved = shift.apply(d.range.start.line, d.range.end.line);
+                            if let Some((start, end)) = moved {
+                                d.range.start.line = start;
+                                d.range.end.line = end;
+                            }
+                            moved.is_some()
+                        });
+                    }
+                }
+                _ => diags.clear(),
+            }
+            *at = version;
+        }
         let before = previous.map(|(_, old)| targets(&old)).unwrap_or_default();
         let after = targets(&change.text);
         if before != after {
@@ -1837,7 +1938,9 @@ impl LanguageServer for Backend {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(300);
         let text = change.text;
-        let root = self.analysis_root_of(&uri);
+        let graph = self.include_graph();
+        let path = uri.to_file_path().map(|p| p.into_owned());
+        let root = path.as_deref().and_then(|p| graph.analysis_root(p));
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(debounce)).await;
             // superseded by a newer edit: let the newest task publish
@@ -1846,6 +1949,9 @@ impl LanguageServer for Backend {
             }
             diag.publish(&uri, version, &text, false, root.as_deref())
                 .await;
+            if let Some(path) = path {
+                diag.publish_including(&path, &graph).await;
+            }
         });
     }
 
@@ -1854,9 +1960,11 @@ impl LanguageServer for Backend {
         p: DocumentDiagnosticParams,
     ) -> Result<DocumentDiagnosticReportResult> {
         let uri = p.text_document.uri;
+        let version = self.docs.get(&uri).map(|d| d.0);
         let text = self.text_for(&uri);
         let diags = self.diagnostics().merged(
             &uri,
+            version,
             &text,
             self.open_docs_snapshot(),
             self.analysis_root_of(&uri).as_deref(),
@@ -1892,7 +2000,9 @@ impl LanguageServer for Backend {
         // would flag every route its parent defines as undefined and
         // every construct it continues as a syntax error.  Roots are
         // the files nothing else includes, and their closures already
-        // cover the fragments.
+        // cover the fragments.  And only files the extension claims by
+        // name, or that are open as Kamailio configurations: any other
+        // `.cfg` or `.m4` can belong to another program.
         //
         // Which file is a root is the include graph's answer, read the
         // same way the graph and the closures read: two readers would
@@ -1915,7 +2025,8 @@ impl LanguageServer for Backend {
         let open = self.open_docs_snapshot();
         let mut items = Vec::new();
         for path in &configs {
-            if graph.is_included(path) {
+            if graph.is_included(path) || !(logic::named_as_config(path) || open.contains_key(path))
+            {
                 continue;
             }
             let Some(uri) = Uri::from_file_path(path) else {
@@ -1927,6 +2038,7 @@ impl LanguageServer for Backend {
             };
             let diags = self.diagnostics().merged(
                 &uri,
+                self.docs.get(&uri).map(|d| d.0),
                 &text,
                 open.clone(), // the sweep reports ROOTS only, so each is its own
                 // analysis context by construction
@@ -2001,20 +2113,33 @@ impl LanguageServer for Backend {
         }
         // a config appearing, vanishing or gaining an include directive
         // changes which file is a fragment of which
+        let old_graph = read_lock(&self.include_graph).clone();
         self.invalidate_include_graph();
         // an open document whose include closure contains a changed
-        // file is answering from a stale read: re-check it
+        // file is answering from a stale read: re-check it.  A deleted
+        // file is in no closure any more, so the includes that could
+        // name it count too, and so does a root that is no longer one.
         let open: Vec<(Uri, String)> = self
             .docs
             .iter()
             .map(|e| (e.key().clone(), e.value().1.clone()))
             .collect();
         for (uri, text) in open {
+            let Some(own) = uri.to_file_path().map(|p| p.into_owned()) else {
+                continue;
+            };
+            let root = self.analysis_root_of(&uri);
             let closure = self.closure_for(&uri, &text);
-            let own = uri.to_file_path().map(|p| p.into_owned());
-            if closure
-                .iter()
-                .any(|(p, _)| changed.contains(p) && Some(p) != own.as_ref())
+            let root_dir = root.as_deref().unwrap_or(&own).parent();
+            let new_root = old_graph
+                .as_ref()
+                .is_some_and(|g| g.analysis_root(&own) != root);
+            if new_root
+                || changed.iter().any(|c| {
+                    *c != own
+                        && (closure.iter().any(|(p, _)| p == c)
+                            || logic::could_include(root_dir, &closure, c))
+                })
             {
                 // not something the user typed: if the warning on
                 // screen is no longer true, say so explicitly
@@ -2055,6 +2180,15 @@ impl LanguageServer for Backend {
                 )
                 .await;
         }
+        // a pulling client is not published to: have it ask again
+        if *read_lock(&self.diagnostics_pulled) && *read_lock(&self.diagnostics_refresh) {
+            let client = self.client.clone();
+            tokio::spawn(async move {
+                let _ = client
+                    .send_request::<request::WorkspaceDiagnosticRefresh>(())
+                    .await;
+            });
+        }
     }
 
     async fn did_close(&self, p: DidCloseTextDocumentParams) {
@@ -2079,7 +2213,8 @@ impl LanguageServer for Backend {
         };
         let pos = p.text_document_position.position;
         // nothing typed in a comment is code, so nothing is offered
-        if analyze::in_comment(&text, Self::offset_at(&text, pos)) {
+        let at = Self::offset_at(&text, pos);
+        if analyze::in_comment(&text, at) {
             return Ok(Some(CompletionResponse::Array(Vec::new())));
         }
         let prefix = Self::line_prefix(&text, pos);
@@ -2147,9 +2282,10 @@ impl LanguageServer for Backend {
         let files = self.closure_for(&uri, &text);
         let cat = read_lock(&self.catalog);
         let core = read_lock(&self.core);
-        let snippets = *read_lock(&self.snippet_completions);
+        let snippets = *read_lock(&self.snippet_completions) && *read_lock(&self.snippet_support);
+        let in_string = analyze::in_string(&text, at);
         let items: Vec<CompletionItem> =
-            logic::completions_with_core_files(&cat, &core, &files, &prefix)
+            logic::completions_with_core_files(&cat, &core, &files, &prefix, in_string)
                 .into_iter()
                 .map(|c| {
                     // functions insert tabstop snippets unless disabled
@@ -2210,13 +2346,14 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         let prefix = Self::line_prefix(&text, pos);
+        let loaded = logic::loaded_modules_multi(&self.closure_for(&uri, &text));
         let cat = read_lock(&self.catalog);
         let core = read_lock(&self.core);
         Ok(
-            logic::signature_at(&cat, &core, &text, &prefix).map(|(sig, doc, active)| {
-                // parameter labels: the signature's TOP-LEVEL
-                // comma-separated pieces (nested parens/brackets and
-                // quoted commas stay whole)
+            logic::signature_at(&cat, &core, &loaded, &prefix).map(|(sig, doc, active)| {
+                // parameter labels: the signature's comma-separated
+                // pieces (nested parentheses and quoted commas stay
+                // whole)
                 let params: Vec<ParameterInformation> = logic::split_params(&sig)
                     .into_iter()
                     .map(|s| ParameterInformation {
@@ -2271,18 +2408,20 @@ impl LanguageServer for Backend {
                 range: None,
             }));
         }
+        let loaded = logic::loaded_modules_multi(&files);
         let cat = read_lock(&self.catalog);
         let core = read_lock(&self.core);
+        let col = byte_col as u32;
         Ok(
-            logic::hover_markdown_at(&cat, &core, &text, &word, pos.line, byte_col as u32).map(
-                |md| Hover {
+            logic::hover_markdown_at(&cat, &core, &loaded, &text, &word, pos.line, col).map(|md| {
+                Hover {
                     contents: HoverContents::Markup(MarkupContent {
                         kind: MarkupKind::Markdown,
                         value: md,
                     }),
                     range: None,
-                },
-            ),
+                }
+            }),
         )
     }
 
@@ -2299,72 +2438,45 @@ impl LanguageServer for Backend {
         let byte_col = analyze::utf16_to_byte(&line_text, pos.character) as u32;
         // a preprocessor symbol resolves to its directive, including
         // when the cursor is on an `#!ifdef` operand rather than code
-        if let Some(word) = analyze::word_at(&line_text, byte_col as usize) {
-            let files = self.closure_for(&uri, &text);
-            if let Some((path, d)) = logic::define_definition(&files, &word) {
-                let target = if path.as_os_str().is_empty() {
-                    Some(uri.clone())
-                } else {
-                    Uri::from_file_path(path)
-                };
-                if let Some(target) = target {
-                    let ftext = files
-                        .iter()
-                        .find(|(p, _)| p == path)
-                        .map(|(_, t)| t.clone())
-                        .unwrap_or_default();
-                    let dl = Self::doc_line(&ftext, d.line);
-                    let c = analyze::byte_to_utf16(&dl, d.col as usize);
-                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                        uri: target,
-                        range: Range {
-                            start: Position::new(d.line, c),
-                            end: Position::new(d.line, c + d.name.chars().count() as u32),
-                        },
-                    })));
-                }
-            }
-        }
-        if let Some(d) = logic::definition_of(&text, pos.line, byte_col) {
-            let def_line = Self::doc_line(&text, d.line);
-            let c = analyze::byte_to_utf16(&def_line, d.col as usize);
-            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                uri,
-                range: Range {
-                    start: Position::new(d.line, c),
-                    end: Position::new(d.line, c),
-                },
-            })));
-        }
-        // not defined in this file: search the include closure
-        let Some(name) = logic::route_symbol_at(&text, pos.line, byte_col) else {
-            return Ok(None);
-        };
         let files = self.closure_for(&uri, &text);
-        for (path, ftext) in files.iter().skip(1) {
-            if let Some(d) = analyze::route_blocks(ftext)
-                .into_iter()
-                .filter(|b| b.kind == "route")
-                .map(|b| analyze::Located {
-                    name: b.name,
-                    line: b.line,
-                    col: b.col,
-                })
-                .find(|d| d.name == name)
-                && let Some(target) = Uri::from_file_path(path)
-            {
-                let def_line = Self::doc_line(ftext, d.line);
-                let c = analyze::byte_to_utf16(&def_line, d.col as usize);
+        if let Some(word) = analyze::word_at(&line_text, byte_col as usize)
+            && let Some((path, d)) = logic::define_definition(&files, &word)
+        {
+            let target = if path.as_os_str().is_empty() {
+                Some(uri.clone())
+            } else {
+                Uri::from_file_path(path)
+            };
+            if let Some(target) = target {
+                let ftext = files
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_default();
+                let dl = Self::doc_line(&ftext, d.line);
+                let c = analyze::byte_to_utf16(&dl, d.col as usize);
                 return Ok(Some(GotoDefinitionResponse::Scalar(Location {
                     uri: target,
                     range: Range {
                         start: Position::new(d.line, c),
-                        end: Position::new(d.line, c),
+                        end: Position::new(d.line, c + d.name.chars().count() as u32),
                     },
                 })));
             }
         }
-        Ok(None)
+        let Some((i, d)) = logic::definition_of(&files, pos.line, byte_col) else {
+            return Ok(None);
+        };
+        let (path, ftext) = &files[i];
+        let Some(target) = Self::closure_uri(&uri, &files[0].0, path) else {
+            return Ok(None);
+        };
+        let def_line = Self::doc_line(ftext, d.line);
+        let at = Position::new(d.line, analyze::byte_to_utf16(&def_line, d.col as usize));
+        Ok(Some(GotoDefinitionResponse::Scalar(Location {
+            uri: target,
+            range: Range::new(at, at),
+        })))
     }
 
     async fn document_symbol(
@@ -2385,36 +2497,26 @@ impl LanguageServer for Backend {
     async fn references(&self, p: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let uri = p.text_document_position.text_document.uri;
         let pos = p.text_document_position.position;
-        let Some((_, text, idx)) = self.doc_with_index(&uri) else {
+        let Some(text) = self.docs.get(&uri).map(|d| d.1.clone()) else {
             return Ok(None);
         };
-        let Some((name, ns)) = Self::route_symbol_at(&text, pos) else {
+        let Some(symbol) = Self::route_symbol_at(&text, pos) else {
             return Ok(None);
         };
         let include_decl = p.context.include_declaration;
-        let root_path = uri.to_file_path().unwrap_or_default();
         let files = self.closure_for(&uri, &text);
-        let aliases = Self::alias_occurrences(&files, &name, &ns);
+        let uses = Self::uses_of(&files, &symbol);
         let mut locs = Vec::new();
-        for (path, ftext) in &files {
-            let Some(furi) = Self::closure_uri(&uri, &root_path, path) else {
+        for (i, (path, ftext)) in files.iter().enumerate() {
+            let Some(furi) = Self::closure_uri(&uri, &files[0].0, path) else {
                 continue;
             };
-            // the root document's main-table occurrences come from the
-            // memoized index; included files, and the strings that arm
-            // a per-kind route, are scanned directly
-            let mut occs = if *path == root_path && ns == logic::RouteNs::Main {
-                logic::ns_occurrences_from(&idx.blocks, &idx.refs, &name, &ns)
-            } else {
-                logic::ns_occurrences(ftext, &name, &ns)
-            };
-            occs.extend(Self::aliases_in(&aliases, path).map(|l| (l, false)));
             let lines = Self::lines_of(ftext);
-            for (l, is_def) in occs {
-                if include_decl || !is_def {
+            for u in uses.iter().filter(|u| u.file == i) {
+                if include_decl || !u.is_def {
                     locs.push(Location {
                         uri: furi.clone(),
-                        range: Self::occurrence_range(&lines, &l),
+                        range: Self::occurrence_range(&lines, &u.at),
                     });
                 }
             }
@@ -2431,15 +2533,16 @@ impl LanguageServer for Backend {
         let Some(text) = self.docs.get(&uri).map(|d| d.1.clone()) else {
             return Ok(None);
         };
-        let Some((name, ns)) = Self::route_symbol_at(&text, pos) else {
+        let Some(symbol) = Self::route_symbol_at(&text, pos) else {
             return Ok(None);
         };
         let lines = Self::lines_of(&text);
-        let hls = logic::ns_occurrences(&text, &name, &ns)
+        let hls = Self::uses_of(&self.closure_for(&uri, &text), &symbol)
             .into_iter()
-            .map(|(l, is_def)| DocumentHighlight {
-                range: Self::occurrence_range(&lines, &l),
-                kind: Some(if is_def {
+            .filter(|u| u.file == 0)
+            .map(|u| DocumentHighlight {
+                range: Self::occurrence_range(&lines, &u.at),
+                kind: Some(if u.is_def {
                     DocumentHighlightKind::WRITE
                 } else {
                     DocumentHighlightKind::READ
@@ -2458,28 +2561,13 @@ impl LanguageServer for Backend {
         let Some(text) = self.docs.get(&uri).map(|d| d.1.clone()) else {
             return Ok(None);
         };
-        let Some((name, ns)) = Self::route_symbol_at(&text, pos) else {
-            // off-symbol: a null response makes the editor block F2
-            return Ok(None);
-        };
-        // rename() rejects the names it cannot follow everywhere, so
-        // block those at prepare
-        if !logic::renamable(&ns) {
-            return Ok(None);
-        }
-        let line = Self::doc_line(&text, pos.line);
-        let byte_col = analyze::utf16_to_byte(&line, pos.character) as u32;
-        let occ = logic::ns_occurrences(&text, &name, &ns)
-            .into_iter()
-            .find(|(l, _)| {
-                l.line == pos.line && byte_col >= l.col && byte_col < l.col + name.len() as u32
-            });
-        let Some((l, _)) = occ else {
+        // off-symbol, a null response makes the editor block F2
+        let Some((symbol, _)) = self.renamable_symbol(&uri, &text, pos)? else {
             return Ok(None);
         };
         Ok(Some(PrepareRenameResponse::RangeWithPlaceholder {
-            range: Self::occurrence_range(&Self::lines_of(&text), &l),
-            placeholder: name,
+            range: Self::occurrence_range(&Self::lines_of(&text), &symbol.at),
+            placeholder: symbol.at.name,
         }))
     }
 
@@ -2532,26 +2620,17 @@ impl LanguageServer for Backend {
         let Some(text) = self.docs.get(&uri).map(|d| d.1.clone()) else {
             return Ok(None);
         };
-        let Some((name, ns)) = Self::route_symbol_at(&text, pos) else {
+        let Some((symbol, files)) = self.renamable_symbol(&uri, &text, pos)? else {
             return Ok(None);
         };
-        match &ns {
-            logic::RouteNs::Kind(k) if k == "event_route" => {
-                // the name is the module's event identifier
-                return Err(tower_lsp_server::jsonrpc::Error::invalid_params(
-                    "event route names are defined by their module and cannot be renamed",
-                ));
-            }
-            logic::RouteNs::Kind(k) if !logic::renamable(&ns) => {
-                return Err(tower_lsp_server::jsonrpc::Error::invalid_params(format!(
-                    "{k} names are referenced from module-function arguments; renaming here would not update those call sites"
-                )));
-            }
-            _ => {}
+        let logic::RouteSymbol { at, ns, .. } = symbol;
+        let name = at.name;
+        // a call with the new name would go where the define sends it
+        if logic::is_defined(&files, &new_name) {
+            return Err(tower_lsp_server::jsonrpc::Error::invalid_params(format!(
+                "'{new_name}' is a #!define name, which Kamailio replaces before it reads the route"
+            )));
         }
-        // rewrite every occurrence in the whole include closure
-        let root_path = uri.to_file_path().unwrap_or_default();
-        let files = self.closure_for(&uri, &text);
         // onto a name already defined there, the rename would leave
         // two definitions, which the real parser rejects
         if new_name != name
@@ -2562,20 +2641,21 @@ impl LanguageServer for Backend {
                 path.display()
             )));
         }
-        let aliases = Self::alias_occurrences(&files, &name, &ns);
+        // rewrite the name wherever the closure spells it; where a
+        // `#!define` stands for it, its value is rewritten
+        let uses = logic::route_uses(&files, &name, &ns);
         let mut changes: std::collections::HashMap<Uri, Vec<TextEdit>> =
             std::collections::HashMap::new();
-        for (path, ftext) in &files {
-            let Some(furi) = Self::closure_uri(&uri, &root_path, path) else {
+        for (i, (path, ftext)) in files.iter().enumerate() {
+            let Some(furi) = Self::closure_uri(&uri, &files[0].0, path) else {
                 continue;
             };
             let lines = Self::lines_of(ftext);
-            let edits: Vec<TextEdit> = logic::ns_occurrences(ftext, &name, &ns)
-                .into_iter()
-                .map(|(l, _)| l)
-                .chain(Self::aliases_in(&aliases, path))
-                .map(|l| TextEdit {
-                    range: Self::occurrence_range(&lines, &l),
+            let edits: Vec<TextEdit> = uses
+                .iter()
+                .filter(|u| u.file == i && u.at.name == name)
+                .map(|u| TextEdit {
+                    range: Self::occurrence_range(&lines, &u.at),
                     new_text: new_name.clone(),
                 })
                 .collect();
@@ -2728,7 +2808,7 @@ impl LanguageServer for Backend {
         };
         let start_line_text = Self::doc_line(&text, p.range.start.line);
         let covers_whole_lines = p.range.start.character == 0
-            && (sel_end > p.range.start.line
+            && (p.range.end.line > p.range.start.line
                 || p.range.end.character
                     >= analyze::byte_to_utf16(&start_line_text, start_line_text.len()));
         if covers_whole_lines
@@ -2774,14 +2854,11 @@ impl LanguageServer for Backend {
         // not untidiness: the real checker rejects the config
         let dups = logic::duplicate_loadmodules(&text);
         if !dups.is_empty() {
+            let lines = Self::lines_of(&text);
             let edits: Vec<TextEdit> = dups
                 .iter()
-                .map(|line| TextEdit {
-                    // take the whole line including its newline
-                    range: Range {
-                        start: Position::new(*line, 0),
-                        end: Position::new(line + 1, 0),
-                    },
+                .map(|span| TextEdit {
+                    range: Self::span_range(&lines, *span),
                     new_text: String::new(),
                 })
                 .collect();
@@ -2789,7 +2866,7 @@ impl LanguageServer for Backend {
             changes.insert(uri.clone(), edits);
             out.push(CodeActionOrCommand::CodeAction(CodeAction {
                 title: format!(
-                    "Remove {} duplicate loadmodule line{}",
+                    "Remove {} duplicate loadmodule{}",
                     dups.len(),
                     if dups.len() == 1 { "" } else { "s" }
                 ),
@@ -2842,30 +2919,11 @@ impl LanguageServer for Backend {
         let Some((_, text, idx)) = self.doc_with_index(&uri) else {
             return Ok(None);
         };
-        let root_path = uri.to_file_path().unwrap_or_default();
         let files = self.closure_for(&uri, &text);
-        // counted in one pass over each file, not once per route; the
-        // root's refs come from the memoized index, included files are
-        // scanned directly
-        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let included: Vec<Vec<analyze::Located>> = files
-            .iter()
-            .filter(|(p, _)| *p != root_path)
-            .map(|(_, t)| analyze::route_refs(t))
-            .collect();
-        for r in idx.refs.iter().chain(included.iter().flatten()) {
-            *counts.entry(r.name.as_str()).or_insert(0) += 1;
-        }
         let lines = Self::lines_of(&text);
-        let lenses = idx
-            .blocks
-            .iter()
-            // only main-table (kind "route") names are route()-callable;
-            // other kinds are armed via module functions we don't track,
-            // so a count would mislead
-            .filter(|b| b.kind == "route" && !b.name.is_empty())
-            .map(|b| {
-                let n = counts.get(b.name.as_str()).copied().unwrap_or(0);
+        let lenses = logic::route_use_counts(&files, &idx)
+            .into_iter()
+            .map(|(b, n)| {
                 let lt = Self::line_in(&lines, b.name_line);
                 let c = analyze::byte_to_utf16(lt, b.name_col as usize);
                 CodeLens {
@@ -2894,17 +2952,18 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         let mut hints: Vec<(logic::Hint, InlayHintKind)> = Vec::new();
+        let files = self.closure_for(&p.text_document.uri, &text);
         if *read_lock(&self.inlay_parameter_names) {
+            let loaded = logic::loaded_modules_multi(&files);
             let cat = read_lock(&self.catalog);
             let core = read_lock(&self.core);
             hints.extend(
-                logic::parameter_hints(&cat, &core, &text)
+                logic::parameter_hints(&cat, &core, &loaded, &text)
                     .into_iter()
                     .map(|h| (h, InlayHintKind::PARAMETER)),
             );
         }
         if *read_lock(&self.inlay_define_values) {
-            let files = self.closure_for(&p.text_document.uri, &text);
             hints.extend(
                 logic::define_hints(&files, &text)
                     .into_iter()
@@ -2947,9 +3006,12 @@ impl LanguageServer for Backend {
         // only the main table takes part: `route(NAME)` is the only
         // call form the server can see, so a failure_route or
         // event_route has no callers it could honestly report
-        let Some((name, logic::RouteNs::Main)) = Self::route_symbol_at(&text, pos) else {
+        let Some(symbol) =
+            Self::route_symbol_at(&text, pos).filter(|s| s.ns == logic::RouteNs::Main)
+        else {
             return Ok(None);
         };
+        let name = symbol.at.name;
         let files = self.closure_for(&uri, &text);
         let Some((def_uri, def_text, block)) = Self::main_definition(&files, &name) else {
             // a call to a route that is defined nowhere: the analyzer

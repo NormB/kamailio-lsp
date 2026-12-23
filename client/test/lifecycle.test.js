@@ -101,19 +101,28 @@ const vscodeStub = {
     StatusBarAlignment: { Left: 1, Right: 2 },
 };
 
+const pause = () => new Promise((r) => setTimeout(r, 2));
+const running = () => clients.filter((c) => c.running).length;
+
 class LanguageClient {
     constructor(_id, _name, serverOptions, clientOptions) {
         this.serverOptions = serverOptions;
         this.clientOptions = clientOptions;
         this.notifications = [];
+        this.running = false;
         clients.push(this);
         log.push('build');
     }
+    // both take a while, as a process does
     async start() {
         log.push('start');
+        await pause();
+        this.running = true;
     }
     async stop() {
         log.push('stop');
+        await pause();
+        this.running = false;
     }
     async sendRequest() {
         return null;
@@ -383,7 +392,73 @@ const lastInit = () => clients[clients.length - 1].clientOptions.initializationO
     );
     assert.strictEqual(statusItem.shown, true, 'and it must be visible');
 
-    console.log('lifecycle: 26 assertions passed');
+    // --- a restarted server announces its catalogue too
+    reset();
+    ext.activate(ctx());
+    await settle();
+    activeEditor = { document: doc('/w/kamailio.cfg', 'kamailio-cfg') };
+    clients[0].handlers['kamailioLsp/catalogue']({ describe: 'Kamailio 6.1.5 (built in)' });
+    const changed = (key) =>
+        handlers.config({
+            affectsConfiguration: (s) => s === NAMESPACE || s === `${NAMESPACE}.${key}`,
+        });
+    await changed('kamailioVersion');
+    await settle();
+    assert.strictEqual(
+        statusItem.shown,
+        false,
+        'what the stopped server said is gone',
+    );
+    clients[1].handlers?.['kamailioLsp/catalogue']?.({ describe: 'Kamailio 5.8.8 (built in)' });
+    assert.ok(
+        statusItem.text.includes('Kamailio 5.8.8') && statusItem.shown,
+        `the bar must follow the restarted server: ${statusItem.text}`,
+    );
+
+    // --- `enable` takes effect both ways while the editor runs
+    settings.enable = false;
+    await changed('enable');
+    await settle();
+    assert.strictEqual(running(), 0, 'turning it off stops the server');
+    assert.strictEqual(clients.length, 2, 'and builds no other');
+    assert.strictEqual(statusItem.shown, false, 'and clears the status bar');
+    settings.enable = true;
+    await changed('enable');
+    await settle();
+    assert.strictEqual(running(), 1, 'turning it on starts one');
+
+    // started disabled, it can still be enabled without a reload
+    reset();
+    settings.enable = false;
+    ext.activate(ctx());
+    await settle();
+    assert.ok(handlers.config, 'the settings are watched while disabled');
+    assert.ok(
+        registeredCommands[`${NAMESPACE}.toggleAssistance`],
+        'the toggle command exists while disabled',
+    );
+    trusted = true;
+    await handlers.trust();
+    await settle();
+    assert.strictEqual(clients.length, 0, 'granting trust does not enable it');
+    settings.enable = true;
+    await changed('enable');
+    await settle();
+    assert.strictEqual(running(), 1, 'enabling it starts the server');
+
+    // --- restarts asked for at the same time leave one server
+    void changed('serverPath');
+    void changed('kamailioSrc');
+    void handlers.trust();
+    await settle();
+    await settle();
+    assert.strictEqual(running(), 1, 'one server runs after overlapping restarts');
+    void changed('serverPath');
+    await ext.deactivate();
+    await settle();
+    assert.strictEqual(running(), 0, 'and none after a shutdown during a restart');
+
+    console.log('lifecycle: 37 assertions passed');
 })().catch((e) => {
     console.error(e);
     process.exit(1);

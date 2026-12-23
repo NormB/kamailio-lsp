@@ -6,7 +6,7 @@
 # Downloads the latest release for this machine, installs the server
 # to ~/.local/bin/kamailio-lsp, and — when the `code` command is
 # available — installs the VS Code extension too. Overrides:
-#   KAMAILIO_LSP_VERSION   release tag        (default: latest)
+#   KAMAILIO_LSP_RELEASE   release tag        (default: latest)
 #   KAMAILIO_LSP_PREFIX    server install dir (default: ~/.local/bin)
 set -eu
 
@@ -20,18 +20,18 @@ command -v curl >/dev/null 2>&1 || fail "curl is required"
 command -v tar  >/dev/null 2>&1 || fail "tar is required"
 
 case "$(uname -s)" in
-    Linux)  OS=linux-gnu ;;
-    Darwin) OS=darwin ;;
+    Linux)  OS=linux-gnu; EXT_OS=linux ;;
+    Darwin) OS=darwin; EXT_OS=darwin ;;
     *) fail "no prebuilt binaries for $(uname -s); see README 'Build & test'" ;;
 esac
 case "$(uname -m)" in
-    x86_64|amd64)   ARCH=x86_64 ;;
-    aarch64|arm64)  ARCH=aarch64 ;;
+    x86_64|amd64)   ARCH=x86_64; EXT_ARCH=x64 ;;
+    aarch64|arm64)  ARCH=aarch64; EXT_ARCH=arm64 ;;
     *) fail "no prebuilt binary for $(uname -m); see README 'Build & test'" ;;
 esac
 
-if [ -n "${KAMAILIO_LSP_VERSION:-}" ]; then
-    TAG="$KAMAILIO_LSP_VERSION"
+if [ -n "${KAMAILIO_LSP_RELEASE:-}" ]; then
+    TAG="$KAMAILIO_LSP_RELEASE"
 else
     TAG=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
         | tr ',' '\n' | grep -m1 '"tag_name"' | cut -d'"' -f4)
@@ -57,12 +57,18 @@ case ":$PATH:" in
        say "      echo 'export PATH=\"$PREFIX:\$PATH\"' >> ~/.profile" ;;
 esac
 
+# The build for this platform carries the server; the universal one
+# looks it up on PATH, and is used only where no such build matches.
+EXT="kamailio-lsp-ext-$TAG-$EXT_OS-$EXT_ARCH.vsix"
 INSTALLED_EDITOR=""
 for editor in code code-insiders codium; do
     command -v "$editor" >/dev/null 2>&1 || continue
     if [ ! -f "$TMP/ext.vsix" ]; then
-        curl -fsSL -o "$TMP/ext.vsix" "$BASE/kamailio-lsp-ext-$TAG.vsix" \
-            || fail "download failed: $BASE/kamailio-lsp-ext-$TAG.vsix"
+        if ! curl -fsSL -o "$TMP/ext.vsix" "$BASE/$EXT"; then
+            EXT="kamailio-lsp-ext-$TAG.vsix"
+            curl -fsSL -o "$TMP/ext.vsix" "$BASE/$EXT" \
+                || fail "download failed: $BASE/$EXT"
+        fi
     fi
     "$editor" --install-extension "$TMP/ext.vsix" --force >/dev/null
     say "Extension installed into $editor."
@@ -85,7 +91,7 @@ else
     say "No 'code'/'code-insiders'/'codium' command was found, so the"
     say "extension was not installed automatically."
     say "To add it by hand:"
-    say "  1. Download: $BASE/kamailio-lsp-ext-$TAG.vsix"
+    say "  1. Download: $BASE/$EXT"
     say "  2. In VS Code press Ctrl+Shift+X, click the '...' menu"
     say "     (top-right of the Extensions panel), choose"
     say "     'Install from VSIX...' and pick the downloaded file."

@@ -112,17 +112,216 @@ fn directive_at(b: &[u8], i: usize) -> bool {
 /// Every conditional directive line, in order: its 0-based line and
 /// keyword (`ifdef`, `ifndef`, `ifexp`, `else`, `endif`).
 pub(crate) fn conditional_lines(text: &str) -> Vec<(u32, &'static str)> {
-    let b = text.as_bytes();
     let class = classify(text);
-    let mut out = Vec::new();
+    conditionals(text, &class)
+        .map(|(line, _, k)| (line, k))
+        .collect()
+}
+
+/// [`conditional_lines`] of a classified text, each with the byte
+/// offset its line starts at.
+pub(crate) fn conditionals<'a>(
+    text: &'a str,
+    class: &'a [Class],
+) -> impl Iterator<Item = (u32, usize, &'static str)> + 'a {
     let mut start = 0;
-    for (n, line) in text.split_inclusive('\n').enumerate() {
-        if let Some(k) = directive_conditional_at(b, &class, start) {
-            out.push((n as u32, k));
+    text.split_inclusive('\n')
+        .enumerate()
+        .filter_map(move |(n, line)| {
+            let at = start;
+            start += line.len();
+            directive_conditional_at(text.as_bytes(), class, at).map(|k| (n as u32, at, k))
+        })
+}
+
+/// A stack that follows the branches of a conditional.
+///
+/// Only one branch is read, so what one opens or closes the other does
+/// not see: `#!else` returns the stack to where the conditional began,
+/// and `#!endif` goes on from where the first branch left it, or from
+/// where the second did when the first changed nothing: the `}` that
+/// follows is then the second's.  Every step takes constant time,
+/// however deep the stack is.
+pub(crate) struct BranchStack<T> {
+    /// Every entry ever pushed, each with the one below it.
+    cells: Vec<(T, Option<usize>)>,
+    top: Option<usize>,
+    /// The open conditionals.
+    conds: Vec<Branch>,
+}
+
+struct Branch {
+    /// The top where the conditional began.
+    entry: Option<usize>,
+    /// The top at the end of the first branch, once an `#!else` ended
+    /// it.
+    first: Option<Option<usize>>,
+}
+
+impl<T> BranchStack<T> {
+    pub(crate) fn new() -> Self {
+        BranchStack {
+            cells: Vec::new(),
+            top: None,
+            conds: Vec::new(),
         }
-        start += line.len();
     }
-    out
+
+    pub(crate) fn push(&mut self, value: T) {
+        self.cells.push((value, self.top));
+        self.top = Some(self.cells.len() - 1);
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<&T> {
+        let (value, below) = &self.cells[self.top?];
+        self.top = *below;
+        Some(value)
+    }
+
+    /// The entry `n` below the top.
+    pub(crate) fn peek(&self, n: usize) -> Option<&T> {
+        let mut at = self.top?;
+        for _ in 0..n {
+            at = self.cells[at].1?;
+        }
+        Some(&self.cells[at].0)
+    }
+
+    pub(crate) fn top_mut(&mut self) -> Option<&mut T> {
+        self.top.map(|at| &mut self.cells[at].0)
+    }
+
+    /// Follow a conditional directive.  One with no opener changes
+    /// nothing.
+    pub(crate) fn conditional(&mut self, keyword: &str) {
+        match keyword {
+            "else" => {
+                if let Some(c) = self.conds.last_mut() {
+                    c.first.get_or_insert(self.top);
+                    self.top = c.entry;
+                }
+            }
+            "endif" => {
+                if let Some(c) = self.conds.pop()
+                    && let Some(first) = c.first
+                    && first != c.entry
+                {
+                    self.top = first;
+                }
+            }
+            _ => self.conds.push(Branch {
+                entry: self.top,
+                first: None,
+            }),
+        }
+    }
+}
+
+/// The braces of a text, matched with each branch of a conditional
+/// read on its own.
+pub(crate) struct Braces {
+    /// Matched `{`/`}` pairs in code, as (open, close) offsets in the
+    /// order of their opening brace.
+    pub pairs: Vec<(usize, usize)>,
+    /// Opening braces of an `#!else` branch that a `}` after the
+    /// `#!endif` closes, which `pairs` gives to the first branch.
+    shared: std::collections::HashMap<usize, usize>,
+}
+
+impl Braces {
+    /// The offset of the brace that closes the one at `open`.
+    fn close_of(&self, open: usize) -> Option<usize> {
+        self.pairs
+            .binary_search_by_key(&open, |p| p.0)
+            .ok()
+            .map(|i| self.pairs[i].1)
+            .or_else(|| self.shared.get(&open).copied())
+    }
+}
+
+/// Match the braces of a classified text.
+///
+/// A block closed in both branches of a conditional reaches the brace
+/// in the last of them.
+pub(crate) fn match_braces(text: &str, class: &[Class]) -> Braces {
+    let mut stack: BranchStack<usize> = BranchStack::new();
+    let mut closes = std::collections::BTreeMap::new();
+    // the closes read in an `#!else` branch, and for each open
+    // conditional where its `#!else` stands and its closes begin
+    let mut later: Vec<(usize, usize)> = Vec::new();
+    let mut elses: Vec<Option<(usize, usize)>> = Vec::new();
+    // an `#!else` branch's open brace and the first branch's beside it
+    let mut twins: Vec<(usize, usize)> = Vec::new();
+    let mut conds = conditionals(text, class).peekable();
+    for (i, c) in text.bytes().enumerate() {
+        while let Some((_, at, k)) = conds.next_if(|c| c.1 <= i) {
+            let ended = match k {
+                "else" => {
+                    if let Some(e) = elses.last_mut() {
+                        e.get_or_insert((at, later.len()));
+                    }
+                    None
+                }
+                "endif" => elses.pop().flatten(),
+                _ => {
+                    elses.push(None);
+                    None
+                }
+            };
+            let other = stack.top;
+            stack.conditional(k);
+            let Some((from, mark)) = ended else { continue };
+            if stack.top == other {
+                // both branches leave the same blocks open
+                if elses.iter().all(Option::is_none) {
+                    closes.extend(later.drain(mark..));
+                }
+                continue;
+            }
+            let (mut a, mut b) = (other, stack.top);
+            while let (Some(x), Some(y)) = (a, b) {
+                let ((open, below), (first, first_below)) = (stack.cells[x], stack.cells[y]);
+                if open < from || x == y {
+                    break;
+                }
+                twins.push((open, first));
+                (a, b) = (below, first_below);
+            }
+        }
+        if class[i] != Class::Code {
+            continue;
+        }
+        match c {
+            b'{' => stack.push(i),
+            b'}' => {
+                if let Some(&open) = stack.pop() {
+                    if elses.iter().any(Option::is_some) {
+                        later.push((open, i));
+                    } else {
+                        closes.insert(open, i);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (open, close) in later.into_iter().rev() {
+        closes.entry(open).or_insert(close);
+    }
+    // an outer conditional's twins come last and are resolved first: an
+    // inner one's can stand on them
+    let mut shared = std::collections::HashMap::new();
+    for (open, first) in twins.into_iter().rev() {
+        if !closes.contains_key(&open)
+            && let Some(&close) = closes.get(&first).or_else(|| shared.get(&first))
+        {
+            shared.insert(open, close);
+        }
+    }
+    Braces {
+        pairs: closes.into_iter().collect(),
+        shared,
+    }
 }
 
 /// Does the newline at `i` end a string or block comment?  Only when
@@ -185,11 +384,138 @@ pub fn cond_paths(text: &str) -> Vec<Vec<(u32, u32)>> {
     out
 }
 
-/// Can lines with these [`cond_paths`] never both be read?  Only when
-/// they sit in different branches of one conditional.
-pub fn mutually_exclusive(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
-    a.iter()
-        .any(|(id, br)| b.iter().any(|(id2, br2)| id == id2 && br != br2))
+/// Which lines of a text the preprocessor can read together.
+///
+/// No directive removes a definition (cfg.lex has none), so a symbol
+/// defined at one line is defined at every later one, and one not
+/// defined at a line was defined at none before it.
+pub struct Conditions {
+    /// [`cond_paths`].
+    paths: Vec<Vec<(u32, u32)>>,
+    /// Per conditional, by its number in `paths`: its line, and the
+    /// symbol it tests and whether it holds when that is defined.
+    /// None for an `#!ifexp`.
+    tests: Vec<(u32, Option<(String, bool)>)>,
+    /// The lines that define a symbol; no name for an include, which
+    /// can define any.
+    binds: Vec<(u32, Option<String>)>,
+}
+
+impl Conditions {
+    /// Read the conditionals of `text`.
+    pub fn new(text: &str) -> Self {
+        let class = classify(text);
+        let tests = conditionals(text, &class)
+            .filter(|(_, _, k)| !matches!(*k, "else" | "endif"))
+            .map(|(line, at, k)| {
+                let symbol = text[at..]
+                    .trim_start_matches([' ', '\t'])
+                    .get(2 + k.len()..)
+                    .and_then(|rest| rest.lines().next())
+                    .and_then(|rest| rest.split_whitespace().next());
+                let test = symbol
+                    .filter(|_| k != "ifexp")
+                    .map(|s| (s.to_string(), k == "ifdef"));
+                (line, test)
+            })
+            .collect();
+        let binds = defines(text)
+            .into_iter()
+            .map(|d| (d.line, Some(d.name)))
+            .chain(include_links(text).into_iter().map(|l| (l.dir_line, None)))
+            .collect();
+        Conditions {
+            paths: cond_paths(text),
+            tests,
+            binds,
+        }
+    }
+
+    fn path(&self, line: u32) -> &[(u32, u32)] {
+        self.paths.get(line as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// Is `line` outside every conditional?
+    pub fn always_read(&self, line: u32) -> bool {
+        self.path(line).is_empty()
+    }
+
+    /// The line after the `#!endif` of the outermost conditional around
+    /// `line`; `line` itself outside every one.
+    pub fn after_conditional(&self, line: u32) -> u32 {
+        let Some((id, _)) = self.path(line).first() else {
+            return line;
+        };
+        (line + 1..self.paths.len() as u32)
+            .find(|&l| self.path(l).first().is_none_or(|(i, _)| i != id))
+            .unwrap_or(self.paths.len() as u32)
+    }
+
+    /// What a branch needs: the line of its test, the symbol, and
+    /// whether that has to be defined.
+    fn needs(&self, (id, branch): (u32, u32)) -> Option<(u32, &str, bool)> {
+        let (line, test) = self.tests.get(id as usize)?;
+        let (symbol, defined) = test.as_ref()?;
+        Some((*line, symbol, *defined == (branch % 2 == 0)))
+    }
+
+    /// Can `symbol` become defined between two lines?  `elsewhere`
+    /// says whether an included file defines it.
+    fn bound_between(
+        &self,
+        symbol: &str,
+        from: u32,
+        to: u32,
+        elsewhere: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        self.binds.iter().any(|(line, name)| {
+            from < *line
+                && *line < to
+                && match name {
+                    Some(n) => n == symbol,
+                    None => elsewhere(symbol),
+                }
+        })
+    }
+
+    /// Can lines `a` and `b` never both be read?  They cannot in two
+    /// branches of one conditional, nor where one needs a symbol
+    /// defined and the other needs it not defined, unless it becomes
+    /// defined after the second test and before the first.
+    /// `elsewhere` says whether an included file defines a symbol.
+    pub fn exclusive(&self, a: u32, b: u32, elsewhere: &dyn Fn(&str) -> bool) -> bool {
+        self.path(a).iter().any(|&x| {
+            self.path(b).iter().any(|&y| {
+                if x.0 == y.0 {
+                    return x.1 != y.1;
+                }
+                let (Some(x), Some(y)) = (self.needs(x), self.needs(y)) else {
+                    return false;
+                };
+                if x.1 != y.1 || x.2 == y.2 {
+                    return false;
+                }
+                let (with, without) = if x.2 { (x, y) } else { (y, x) };
+                with.0 < without.0 || !self.bound_between(x.1, without.0, with.0, elsewhere)
+            })
+        })
+    }
+
+    /// Is `earlier` read in every run that reads `later`?  Each
+    /// condition around it has to be one around `later` too.
+    pub fn implied(&self, earlier: u32, later: u32) -> bool {
+        self.path(earlier).iter().all(|&x| {
+            self.path(later).iter().any(|&y| {
+                if x.0 == y.0 {
+                    return x.1 == y.1;
+                }
+                let (Some(x), Some(y)) = (self.needs(x), self.needs(y)) else {
+                    return false;
+                };
+                x.1 == y.1 && x.2 == y.2 && (!x.2 || !self.bound_between(x.1, x.0, y.0, &|_| true))
+            })
+        })
+    }
 }
 
 /// Per-byte classification: code, string interior, comment, or
@@ -210,6 +536,13 @@ pub(crate) fn classify(text: &str) -> Vec<Class> {
 pub fn in_comment(text: &str, at: usize) -> bool {
     let at = at.min(text.len());
     text.is_char_boundary(at) && scan(&text[..at]).1 == Class::Comment
+}
+
+/// Whether byte offset `at` (a cursor sitting before that byte) is
+/// inside a quoted string.
+pub fn in_string(text: &str, at: usize) -> bool {
+    let at = at.min(text.len());
+    text.is_char_boundary(at) && scan(&text[..at]).1 == Class::Str
 }
 
 /// [`classify`] plus what the scanner is still inside when the text
@@ -464,8 +797,10 @@ static_regex!(
 pub struct Define {
     /// The bound name.
     pub name: String,
-    /// The value, joined across backslash continuations; empty for a
-    /// bare `#!define NAME` or an env-sourced form.
+    /// The value as cfg.lex 6.1.5 collects it: it drops a backslash
+    /// and the newline after it (line 1431) and keeps every other
+    /// character (line 1439).  Empty for a bare `#!define NAME`, and
+    /// for the `defenv` family, whose value the environment holds.
     pub value: String,
     /// The directive keyword as written (`define`, `substdef`, ...).
     pub directive: String,
@@ -573,11 +908,13 @@ fn parse_define(text: &str, lines: &Lines, start: usize, end: usize) -> Option<D
     if name_len == 0 {
         return None;
     }
-    let value = tail[name_len..]
-        .replace('\\', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    // `NAME=VARIABLE` names an environment variable, whose value is
+    // read when Kamailio starts (cfg.lex 6.1.5:2252 `pp_define_env`)
+    let value = if kw.contains("defenv") {
+        String::new()
+    } else {
+        tail[name_len..].replace("\\\n", "").trim().to_string()
+    };
     let (line, col) = lines.line_col(start + 2 + kw.len() + name_off);
     Some(Define {
         name: tail[..name_len].to_string(),
@@ -1039,17 +1376,45 @@ pub struct Block {
     pub name_line: u32,
     /// 0-based start column of the route NAME (keyword col if unnamed).
     pub name_col: u32,
+    /// The name is written in quotes, where no `#!define` replaces it.
+    pub quoted: bool,
+}
+
+/// `text` with every comment blanked out, byte for byte.
+fn without_comments<'a>(text: &'a str, classes: &[Class]) -> std::borrow::Cow<'a, str> {
+    if !classes.contains(&Class::Comment) {
+        return text.into();
+    }
+    let blanked = text
+        .bytes()
+        .zip(classes)
+        .map(|(c, class)| if *class == Class::Comment { b' ' } else { c })
+        .collect();
+    String::from_utf8(blanked)
+        .expect("a comment starts and ends between characters")
+        .into()
+}
+
+/// Whether the name at a position stands in quotes, which makes it a
+/// STRING token: no `#!define` replaces it (cfg.lex expands an ID).
+pub(crate) fn is_quoted(text: &str, lines: &Lines, line: u32, col: u32) -> bool {
+    lines
+        .offset(line, col)
+        .checked_sub(1)
+        .is_some_and(|i| matches!(text.as_bytes()[i], b'"' | b'\''))
 }
 
 /// [`route_defs`] with block extents: braces are matched through the
 /// comment/string classifier, so a `}` in a string or comment does not
-/// close a block; an unterminated block extends to end of text.
+/// close a block; an unterminated block extends to end of text.  A
+/// comment can stand between any two tokens of the header.
 pub fn route_blocks(text: &str) -> Vec<Block> {
     let classes = classify(text);
     let lines = Lines::new(text);
+    let braces = match_braces(text, &classes);
     let b = text.as_bytes();
     let mut out = Vec::new();
-    for c in re_route_def().captures_iter(text) {
+    for c in re_route_def().captures_iter(&without_comments(text, &classes)) {
         let whole = c.get(0).expect("capture group 0 is the whole match");
         let start = whole.start();
         if classes.get(start) != Some(&Class::Code) {
@@ -1059,28 +1424,9 @@ pub fn route_blocks(text: &str) -> Vec<Block> {
         if start > 0 && is_word(b[start - 1]) {
             continue;
         }
-        // the match ends just past the opening brace
-        let mut depth = 1usize;
-        let mut i = whole.end();
-        let mut close = None;
-        while i < b.len() {
-            if classes[i] == Class::Code {
-                match b[i] {
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(i);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            i += 1;
-        }
         let (line, col) = lines.line_col(start);
-        let (end_line, end_col) = match close {
+        // the match ends just past the opening brace
+        let (end_line, end_col) = match braces.close_of(whole.end() - 1) {
             Some(p) => {
                 let (l, c2) = lines.line_col(p);
                 (l, c2 + 1)
@@ -1104,6 +1450,7 @@ pub fn route_blocks(text: &str) -> Vec<Block> {
             end_col,
             name_line,
             name_col,
+            quoted: is_quoted(text, &lines, name_line, name_col),
         });
     }
     out

@@ -20,8 +20,28 @@ fn mk_tree(root: &std::path::Path) {
     );
 }
 
+/// A client that renders snippet completions.
+fn snippet_caps() -> serde_json::Value {
+    serde_json::json!({"textDocument":{"completion":{"completionItem":{"snippetSupport":true}}}})
+}
+
 fn boot(
     tag: &str,
+    extra_opts: serde_json::Value,
+    stub_errors: usize,
+) -> (
+    common::Scratch,
+    Server,
+    std::sync::mpsc::Receiver<serde_json::Value>,
+    std::process::ChildStdin,
+    String,
+) {
+    boot_as(tag, snippet_caps(), extra_opts, stub_errors)
+}
+
+fn boot_as(
+    tag: &str,
+    capabilities: serde_json::Value,
     extra_opts: serde_json::Value,
     stub_errors: usize,
 ) -> (
@@ -91,7 +111,7 @@ fn boot(
     common::write_msg(
         &mut stdin,
         &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "capabilities":{}, "initializationOptions": opts}}),
+            "capabilities": capabilities, "initializationOptions": opts}}),
     );
     common::wait_for(&rx, |v| v["id"] == 1, "init");
     common::write_msg(
@@ -193,4 +213,48 @@ fn cache_dir_option_is_honored() {
     let n = std::fs::read_dir(&cache).map(|d| d.count()).unwrap_or(0);
     assert!(n >= 1, "cacheDir option ignored: {} entries", n);
     child.kill().ok();
+}
+
+#[test]
+fn a_client_without_snippet_support_gets_plain_text() {
+    let (_base, _child, rx, mut stdin, uri) =
+        boot_as("plain", serde_json::json!({}), serde_json::json!({}), 0);
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{
+            "textDocument":{"uri":uri},"position":{"line":1,"character":18}}}),
+    );
+    let v = common::wait_for(&rx, |v| v["id"] == 2, "completion");
+    let item = completion_item(&v, "my_func").expect("my_func offered");
+    assert!(
+        item.get("insertTextFormat").is_none() && item.get("insertText").is_none(),
+        "{item}"
+    );
+}
+
+/// Whether the cursor is in a string is the document's to say: a string
+/// can open on an earlier line.
+#[test]
+fn a_string_is_read_across_lines_when_completing() {
+    let (_base, _child, rx, mut stdin, uri) = boot("multiline", serde_json::json!({}), 0);
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":2},
+            "contentChanges":[{"text":"loadmodule \"mymod.so\"\nrequest_route {\n    xlog(\"L_INFO\", \"one\n  two $\n  end\"); \n}\n"}]}}),
+    );
+    let mut id = 2;
+    let mut count = |line: u32, character: u32| {
+        id += 1;
+        common::write_msg(
+            &mut stdin,
+            &serde_json::json!({"jsonrpc":"2.0","id":id,"method":"textDocument/completion","params":{
+                "textDocument":{"uri":uri},"position":{"line":line,"character":character}}}),
+        );
+        let v = common::wait_for(&rx, |v| v["id"] == id, "completion");
+        v["result"].as_array().map_or(0, Vec::len)
+    };
+    assert_eq!(count(3, 6), 0, "inside a string opened a line above");
+    assert_ne!(count(3, 7), 0, "a pseudo-variable inside it");
+    assert_ne!(count(4, 8), 0, "after the string closed on this line");
 }

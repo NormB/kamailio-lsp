@@ -194,3 +194,35 @@ fn every_name_binding_directive_in_the_real_lexer_binds_a_name() {
          does not recognise them: {blind:?}"
     );
 }
+
+#[test]
+fn an_environment_define_has_no_value() {
+    // cfg.lex 6.1.5:2252 `pp_define_env`: the name ends at `=`, and the
+    // value is what the environment holds
+    let text = "#!defenv A=VA\n#!defenvs B=VB\n#!trydefenv C=VC\n#!trydefenvs D=VD\n#!defenv E\n";
+    let got: Vec<(String, String)> = defines(text)
+        .into_iter()
+        .map(|d| (d.name, d.value))
+        .collect();
+    let none = |n: &str| (n.to_string(), String::new());
+    assert_eq!(
+        got,
+        vec![none("A"), none("B"), none("C"), none("D"), none("E")]
+    );
+    let files = [(std::path::PathBuf::from("a.cfg"), text.to_string())];
+    let hover = kamailio_lsp::logic::define_hover(&files, "A").expect("A is defined");
+    assert!(
+        hover.contains("from the environment") && !hover.contains("VA"),
+        "{hover}"
+    );
+}
+
+#[test]
+fn only_an_escaped_newline_is_dropped_from_a_value() {
+    // cfg.lex 6.1.5:1431 eats `\` before a newline; 1439 adds every
+    // other character to the value
+    let header = r#""X-A: b\r\n""#;
+    let text = format!("#!define HDR {header}\n#!define TWO a  \\\n  b\n");
+    let got: Vec<String> = defines(&text).into_iter().map(|d| d.value).collect();
+    assert_eq!(got, vec![header.to_string(), "a    b".into()]);
+}

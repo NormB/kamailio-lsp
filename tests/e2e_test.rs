@@ -1012,3 +1012,64 @@ fn selection_range_grows_outward_over_stdio() {
     );
     child.kill().ok();
 }
+
+/// Nested braces cost one level each in the nested answers.  The text
+/// is far deeper than a release build's stack takes.
+#[test]
+fn deeply_nested_braces_do_not_end_the_server() {
+    let scratch = common::Scratch::new("kamlsp-deep");
+    let dir = scratch.path().to_path_buf();
+    std::fs::create_dir_all(&dir).expect("the test can create its directory");
+    let mut child = Server::new(
+        Command::new(env!("CARGO_BIN_EXE_kamailio-lsp"))
+            .env("KAMAILIO_LSP_BIN", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server binary starts"),
+        &dir,
+    );
+    let rx = common::spawn_reader(&mut child);
+    let mut stdin = child
+        .stdin
+        .take()
+        .expect("the server was spawned with a piped stdin");
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+    );
+    common::wait_for(&rx, |v| v["id"] == 1, "init");
+    let uri = format!("file://{}", dir.join("deep.cfg").display());
+    let nested = |n: usize| {
+        format!(
+            "request_route {{\n{}\n{}\n}}\n",
+            "if(1){".repeat(n),
+            "}".repeat(n)
+        )
+    };
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":uri,"languageId":"kamailio-cfg","version":1,"text":nested(30000)}}}),
+    );
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{
+            "textDocument":{"uri":uri}}}),
+    );
+    let v = common::wait_for(&rx, |v| v["id"] == 2, "documentSymbol");
+    assert_eq!(v["result"][0]["name"], "request_route");
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":nested(100000)}]}}),
+    );
+    common::write_msg(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc":"2.0","id":3,"method":"textDocument/selectionRange","params":{
+            "textDocument":{"uri":uri},"positions":[{"line":2,"character":0}]}}),
+    );
+    let v = common::wait_for(&rx, |v| v["id"] == 3, "selectionRange");
+    assert!(!v["result"][0]["parent"].is_null(), "{}", v["result"]);
+}
