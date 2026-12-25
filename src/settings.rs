@@ -1,10 +1,10 @@
 //! The server's settings, as one typed struct.
 //!
 //! Each setting's name and type are written once, here. The server
-//! reads `initializationOptions` into [`Settings`](crate::settings::Settings) and a
-//! `workspace/didChangeConfiguration` payload into [`LiveSettings`](crate::settings::LiveSettings),
-//! the settings that apply without a restart. [`Settings::keys`](crate::settings::Settings::keys) and
-//! [`LiveSettings::keys`](crate::settings::LiveSettings::keys) list them for the gates that hold the client
+//! reads `initializationOptions` into [`Settings`] and a
+//! `workspace/didChangeConfiguration` payload into [`LiveSettings`],
+//! the settings that apply without a restart. [`Settings::keys`] and
+//! [`LiveSettings::keys`] list them for the gates that hold the client
 //! manifest and the documentation against the server.
 //!
 //! A value of the wrong type is ignored on its own, so one malformed

@@ -26,6 +26,9 @@ toml = "1"
 # (https://google.github.io/styleguide/rustguide.html), denied in every
 # target. scripts/gate.sh and CI run clippy with these;
 # tests/style_test.rs keeps the list here and in fuzz/Cargo.toml.
+[lints.rust]
+unsafe_code = "forbid"
+
 [lints.clippy]
 borrowed_box = "deny"
 ptr_arg = "deny"

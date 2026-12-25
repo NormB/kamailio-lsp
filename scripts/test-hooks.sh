@@ -277,21 +277,15 @@ commit refuse "clippy warning" src/lib.rs "//! A stand-in crate.
 pub fn add_one(x: u32) -> u32 {
     return x + 1;
 }"
-# undocumented_unsafe_blocks is off unless [lints] turns it on, so these two
-# prove the stand-in crate is linted with the real tables.
-commit refuse "a lint from [lints]: unsafe block without SAFETY" src/lib.rs "//! A stand-in crate.
-
-/// The letter a.
-pub fn a() -> &'static str {
-    unsafe { std::str::from_utf8_unchecked(b\"a\") }
-}" "Change a file" "undocumented_unsafe_blocks"
-commit accept "unsafe block with SAFETY" src/lib.rs "//! A stand-in crate.
+# unsafe_code is allowed unless [lints] forbids it, so this proves the
+# stand-in crate is linted with the real tables.
+commit refuse "a lint from [lints]: unsafe_code is forbidden" src/lib.rs "//! A stand-in crate.
 
 /// The letter a.
 pub fn a() -> &'static str {
     // SAFETY: b\"a\" is one ASCII byte, which is valid UTF-8.
     unsafe { std::str::from_utf8_unchecked(b\"a\") }
-}"
+}" "Change a file" "usage of an \`unsafe\` block"
 commit refuse "clippy warning in the fuzz package" fuzz/src/main.rs "//! A stand-in fuzz package.
 
 fn main() {
