@@ -103,8 +103,9 @@ and the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/).
 `rustfmt.toml` sets its options, and some of them are unstable, so
 format with `scripts/fmt.sh fix`. It runs rustfmt from a pinned
 nightly. The crate itself builds on stable. Clippy denies the guide's
-lints through the `[lints]` tables in both manifests, and
-`tests/style_test.rs` checks the rest.
+lints through the `[lints]` tables in both manifests, the server's
+package forbids `unsafe_code`, and `tests/style_test.rs` checks the
+rest.
 
 ```sh
 scripts/gate.sh commit         # rustfmt check, clippy, the full suite

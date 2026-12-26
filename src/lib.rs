@@ -22,5 +22,4 @@ pub mod logic;
 pub mod outline;
 /// The tower-lsp-server wiring.
 pub mod server;
-/// The server's settings, as one typed struct.
 pub mod settings;
