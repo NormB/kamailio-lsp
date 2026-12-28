@@ -3,8 +3,9 @@
 #
 # The one open issue "Nightly CI full failed". `failed` opens it, or adds
 # the run to it once: a run that is re-run and fails again adds nothing.
-# `passed` closes it, naming the run that passed. ci-full.yml runs it with
-# GITHUB_REPOSITORY, GITHUB_SHA and RUN (the run's address) set.
+# `passed` closes it, naming the run that passed. rerun-not-acquired.yml
+# runs `failed` and ci-full.yml `passed`, with GITHUB_REPOSITORY, GITHUB_SHA
+# and RUN (the run's address) set.
 # tests/nightly_issue_test.rs drives it.
 set -euo pipefail
 
