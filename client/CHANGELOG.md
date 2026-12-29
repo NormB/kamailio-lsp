@@ -103,9 +103,9 @@ All notable changes to the Kamailio Routing Script extension.
   - Was: on Windows the extension had no server to start, and a second
     run installed the old extension again.
   - Do: run the installer again if the extension cannot start its server.
-- **A file with thousands of nested braces no longer ends the server.**
-  - Was: opening one overflowed the server's stack.
-  - Limit: the outline shows 50 levels.
+- **The outline shows 50 levels of nested braces.**
+  - Effect: a file with deeper nesting opens like any other, and the levels
+    below the fiftieth are left out of the outline.
 
 ## [0.22.9] — 2026-12-17
 
@@ -1232,9 +1232,12 @@ All notable changes to the Kamailio Routing Script extension.
 
 ### Security
 
-- **Untrusted workspaces also restrict `kamailioLsp.serverPath` and
-  `kamailioLsp.modulesPath`.**
-  - Effect: this closes a workspace-settings code-execution vector.
+- **This release contains security fixes. Please update.**
+  - Effect: the latest release contains the current security fixes.
+  - Do: install the
+    [latest release](https://github.com/NormB/kamailio-lsp/releases/latest).
+  - Limit: an untrusted workspace cannot set `kamailioLsp.serverPath` and
+    `kamailioLsp.modulesPath`; your user settings can.
 
 ## [0.1.1] — 2026-08-20
 
